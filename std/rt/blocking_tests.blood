@@ -610,13 +610,17 @@ test "blocking_reserve_at: admits below BLOCKING_QUEUE_CAP counting reservations
     let done0: u32 = rtb_done_wake(page)
     let wake0: u32 = std.rt.atomic_load_at<u32>(page + BLK_WAKE_OFF, std.sync.Ordering.SeqCst)
     pool_st(page + BLK_QUEUED_OFF, BLOCKING_QUEUE_CAP - 2u64)
+    // The first admission marks the page used, for good.
+    assert pool_ld(page + BLK_USED_OFF) == 0u64
     assert blocking_reserve_at(page) && pool_ld(page + BLK_RESERVED_OFF) == 1u64
+    assert pool_ld(page + BLK_USED_OFF) == 1u64
     assert blocking_reserve_at(page) && pool_ld(page + BLK_RESERVED_OFF) == 2u64
     // Queued plus reserved reached the cap: refused at once, nothing counted.
     assert !blocking_reserve_at(page) && pool_ld(page + BLK_RESERVED_OFF) == 2u64
     pool_st(page + BLK_RESERVED_OFF, 0u64)
     pool_st(page + BLK_QUEUED_OFF, BLOCKING_QUEUE_CAP)
     assert !blocking_reserve_at(page) && pool_ld(page + BLK_RESERVED_OFF) == 0u64
+    assert pool_ld(page + BLK_USED_OFF) == 1u64
     assert pool_ld(page + BLK_QUEUED_OFF) == BLOCKING_QUEUE_CAP
     assert rtb_waiters(page) == 1u32 && rtb_done_wake(page) == done0
     assert std.rt.atomic_load_at<u32>(page + BLK_WAKE_OFF, std.sync.Ordering.SeqCst) == wake0

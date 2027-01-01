@@ -51,6 +51,10 @@ pub const BLK_DONE_WAKE_OFF: u64 = 17668u64;
 /// that read it when reserving its worker resets the backoff only if no failure armed one since
 /// ([[blocking_finish_spawn_since]]), so a stale success never erases a newer backoff.
 priv const BLK_SPAWN_ARM_GEN_OFF: u64 = 17672;
+/// `1` once [[blocking_reserve_at]] has admitted a job on the page, and never cleared. Every job,
+/// worker and owed worker is counted after an admission, so while this reads `0` the pool is idle
+/// and [[pool_wait_unsliced]] answers without `BLK_LOCK_OFF`.
+pub const BLK_USED_OFF: u64 = 17680u64;
 
 /// Heap FIFO node for `std.rt.OffPoolTasks`: `{ next, code, live, pay, gen, _pad, env... }` (16-byte aligned payload).
 pub const BLK_NODE_NEXT: u64 = 0u64;
@@ -183,14 +187,18 @@ pub fn blocking_set_cap(cap: u64) -> bool {
 }
 
 /// Admits one job on `page` while queued plus reserved jobs stay below `BLOCKING_QUEUE_CAP`,
-/// counting it in `BLK_RESERVED_OFF` until [[blocking_fork]] links it. Never parks, and takes the
+/// counting it in `BLK_RESERVED_OFF` until [[blocking_fork]] links it. Marks the page used
+/// (`BLK_USED_OFF`) before the count rises. Never parks, and takes the
 /// lock without a scheduler handoff, so admitting a job whose `live` is already counted cannot trap.
 @overflow(wrap)
 pub fn blocking_reserve_at(page: u64) -> bool {
     pool_lock_no_hint(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
     let reserved: u64 = pool_ld(page + BLK_RESERVED_OFF);
     let admit: bool = pool_ld(page + BLK_QUEUED_OFF) + reserved < BLOCKING_QUEUE_CAP;
-    if admit { pool_st(page + BLK_RESERVED_OFF, reserved + 1u64) }
+    if admit {
+        std.rt.atomic_store_at<u64>(page + BLK_USED_OFF, 1u64, std.sync.Ordering.SeqCst);
+        pool_st(page + BLK_RESERVED_OFF, reserved + 1u64)
+    }
     std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
     admit
 }

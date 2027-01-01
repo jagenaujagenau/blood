@@ -5116,6 +5116,23 @@ pub fn pool_host_wait_slice_ns() -> u64 {
     pool_wait_slice_ns_on(page)
 }
 
+/// Whether [[pool_host_wait_slice_ns]] is `0`, for the park of a vthread, which asks at every
+/// park. Two loads answer while the compute pool is not running and no blocking job was ever
+/// admitted (`BLK_USED_OFF`): then every count [[pool_blocking_retry_slice_ns_on]] reads under its
+/// lock is `0`. That is every park of a program that forks only vthreads.
+@inline
+@overflow(wrap)
+priv fn pool_wait_unsliced() -> bool {
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
+    if page == 0 { return true }
+    if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire) != POOL_RUNNING
+        && std.rt.atomic_load_at<u64>(page + BLK_USED_OFF, std.sync.Ordering.SeqCst) == 0
+    {
+        return true
+    }
+    pool_wait_slice_ns_on(page) == 0
+}
+
 /// [[pool_host_wait_slice_ns]] on `page`: the slice of every wait that must not outlive a rescue
 /// pass nobody will make (a contended `Mutex`, a scope join, a host wait). Never blocks.
 @overflow(wrap)
@@ -10385,7 +10402,7 @@ pub fn park_point(
     if timeout_ns is .Some(0) { return }
     // A vthread holds no runnable token, and its park frees the carrier. It skips the handoff
     // unless the pool needs this waiter to look again (a nonzero slice).
-    if timeout_ns is .None && task_tls_read(TLS_VT_CUR) != 0u64 && pool_host_wait_slice_ns() == 0
+    if timeout_ns is .None && task_tls_read(TLS_VT_CUR) != 0u64 && pool_wait_unsliced()
         && vt_park(addr, expect, 0u64)
     {
         return
