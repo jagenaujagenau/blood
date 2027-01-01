@@ -10,7 +10,7 @@ in the same way at every call site, and a helper that waits needs `std.sys.Clock
 [What Color is Your Function?](https://journal.stuffwithstuff.com/2015/02/01/what-color-is-your-function/)
 argues for keeping that, as Go does by making a blocked call cheap.
 
-Blood keeps the property, but under `PoolTasks` a blocked task still costs an OS thread: the pool
+Blood keeps that, but under `PoolTasks` a blocked task still costs an OS thread: the pool
 hands its runnable token to another 8 MiB-reserved OS thread, up to `Tasks.carrier_limit()`.
 `bench/scheduler-eval` shows the cost: `w3` needs a thread per sleeping task, and `w5` times out:
 blocked shards hold every slot.
@@ -90,7 +90,8 @@ pages) and unmaps the rest.
 ### Placement
 
 `vt_fork` pushes a job, unstarted, onto the inbox of the forker's carrier (the first one for a
-thread that is not a vthread) with one CAS. The carrier that starts it gives it a record and keeps it (rule 1). An idle
+thread that is not a vthread) with one CAS. The carrier that starts it gives it a record and keeps it (rule 1),
+and hands job nodes back for later forks 32 at a time (glibc frees across threads slowly). An idle
 carrier takes unstarted jobs only: half of those behind a running vthread, or a lone one after
 that run has lasted 100 us, so a pair that talks over a channel shares a carrier and trades the
 thread by handoff (rule 2). A carrier that hosts a vthread offers a burst (three forked jobs
@@ -133,7 +134,7 @@ one naps, and at most half as many carriers look for jobs as are awake.
    unless its own carrier has work queued.
    A timed park also sits on its carrier's timer list. An idle carrier spins briefly, then sleeps
    three quarters of the way to the nearest deadline at a time: macOS ends a timed wait 15% to
-   26% late (1 ms sleep: 237 us before, 15 us now).
+   26% late.
    A pinned park blocks every vthread homed on that carrier until it returns. Inside an `@export`
    frame or an arena block, a `recv` deadlocks if the sender is homed on the same carrier.
 6. **Blocking system calls pin the carrier.** File and socket calls keep their carrier, as under
@@ -163,8 +164,8 @@ thread. A park a cancel may end waits in one of two lock-free slots on its scope
 
 | Design | Why not now |
 |---|---|
-| Retrofit `PoolTasks` so every job runs on a vthread | The pool's token lending, helping joins and 12k lines of `std/rt/sync.blood` assume a job runs to completion on its thread. A separate layer measures the idea first; if it wins, it replaces the pool. |
-| Stackless continuations (`compiler/bir/suspends.blood`, `WAIT_BACKEND_CONT`) | The suspend inference exists; the lowering does not. It is compiler work on every backend and the BIR VM. |
+| Retrofit `PoolTasks` so every job runs on a vthread | The pool's token lending, helping joins and 12k lines of `std/rt/sync.blood` assume a job runs to completion on its thread. A separate layer measures the idea first. |
+| Stackless continuations (`compiler/bir/suspends.blood`, `WAIT_BACKEND_CONT`) | The suspend inference exists, the lowering does not: compiler work on every backend and the BIR VM. |
 | A compiler intrinsic for the switch (inline asm, about 5 ns) | `std` must build with the pinned release compiler, so a new intrinsic waits a release. `_setjmp`/`_longjmp` save registers only; `swapcontext` also saved the signal mask, four system calls a switch on macOS. `shortcut: libc setjmp switch, replace with an intrinsic once a release carries one.` |
 | Per-vthread arena | Arena memory exists only inside `provide { std.mem.Arena }` blocks, so pinning there (rule 4) is rare. |
 

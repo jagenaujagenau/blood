@@ -542,6 +542,12 @@ priv fn blocking_node_new(live: u64, code: u64, env: u64, pay: u64) -> u64 {
     let alloc_pay: u64 = if pay <= JOB_INLINE { JOB_INLINE } else { pay };
     let node: u64 = rt_alloc(BLK_NODE_ENV + alloc_pay);
     if node == 0u64 { return 0u64 }
+    blocking_node_fill(node, live, code, env, pay)
+}
+
+/// Fills `node`, a block of [[blocking_node_new]]'s size for `pay`, and returns it.
+@overflow(trap)
+priv fn blocking_node_fill(node: u64, live: u64, code: u64, env: u64, pay: u64) -> u64 {
     rt_store_u64(node, BLK_NODE_NEXT, 0u64);
     rt_store_u64(node, BLK_NODE_CODE, code);
     rt_store_u64(node, BLK_NODE_LIVE, live);

@@ -91,6 +91,9 @@ priv const VT_DONE: u64 = 4u64;
 
 /// The process-wide page at [[ROOT_VT_PAGE]]:
 /// - `VTG_WAITERS`: vthreads linked in the wait table (`SeqCst`), on its own line.
+/// - `VTG_SPARE`: the stack of job nodes kept for the next forks, as in `C_INBOX` (newest node,
+///   count in the high 16 bits), and `VTG_SPARE_LOCK`, which the one thread popping it holds
+///   ([[vt_node_keep]], [[vt_node_take]]). On a line of their own.
 /// - `VTG_CARRIERS`: carrier count, fixed at mapping.
 /// - `VTG_PINNED`: parks that fell through to the OS futex ([[vt_pinned_parks]]).
 /// - `VTG_HOOK`: code address of [[vt_hook_run]], written before the page is published.
@@ -105,6 +108,8 @@ priv const VT_DONE: u64 = 4u64;
 ///   there ([[vt_os_park_enter]]), apart from the bucket locks so a wake reads an idle line.
 priv const VT_PAGE_BYTES: u64 = 65536u64;
 priv const VTG_WAITERS: u64 = 0u64;
+priv const VTG_SPARE_LOCK: u64 = 64u64;
+priv const VTG_SPARE: u64 = 72u64;
 priv const VTG_CARRIERS: u64 = 136u64;
 priv const VTG_PINNED: u64 = 144u64;
 priv const VTG_HOOK: u64 = 152u64;
@@ -130,7 +135,9 @@ priv const VT_BUCKETS: u64 = 1024u64;
 /// it started that have not finished (`C_LIVE`, its own thread only), how many parks there
 /// switched straight to the next vthread (`C_HANDOFFS`, written on its own thread only), and the
 /// FIFO of vthreads that a vthread running on it made runnable (`C_LOCAL_HEAD`, `C_LOCAL_TAIL`:
-/// its own thread only, so no lock; [[vt_next]] moves them behind `C_HEAD`'s). Last, on a line of their
+/// its own thread only, so no lock; [[vt_next]] moves them behind `C_HEAD`'s). Then the job nodes it
+/// started jobs from and has not handed back yet (`C_SPARE`, `C_SPARE_TAIL`, `C_SPARE_N`: its own
+/// thread only, [[vt_node_keep]]). Last, on a line of their
 /// own that the carrier rarely writes, the words a forking thread uses: the inbox of jobs just
 /// forked (`C_INBOX`: the newest node, linked to older ones, with their count in the high 16
 /// bits; [[vt_push_new]], [[vt_inbox_take]]), `C_SLEEPING` and `C_STARTED`.
@@ -155,6 +162,9 @@ priv const C_LIVE: u64 = 128u64;
 priv const C_HANDOFFS: u64 = 136u64;
 priv const C_LOCAL_HEAD: u64 = 144u64;
 priv const C_LOCAL_TAIL: u64 = 152u64;
+priv const C_SPARE: u64 = 160u64;
+priv const C_SPARE_TAIL: u64 = 168u64;
+priv const C_SPARE_N: u64 = 176u64;
 priv const C_INBOX: u64 = 192u64;
 priv const C_SLEEPING: u64 = 200u64;
 priv const C_STARTED: u64 = 204u64;
@@ -173,6 +183,10 @@ priv const VT_START_EVERY: u64 = 61u64;
 priv const VT_TIMER_LAST_NS: u64 = 16_000u64;
 /// Most unstarted jobs one steal moves ([[vt_steal]]).
 priv const VT_STEAL_MAX: u64 = 32u64;
+/// How many job nodes a carrier collects before it hands them back in one push, and the most the
+/// shared stack holds (88 bytes each) before a carrier frees its batch instead ([[vt_node_keep]]).
+priv const VT_SPARE_BATCH: u64 = 32u64;
+priv const VT_SPARE_MAX: u64 = 4096u64;
 /// Most finished records a carrier keeps. A kept record holds the pages its jobs touched: its
 /// header and the top of its stack, 32 KiB with 16 KiB pages, so about 2 MiB a carrier (at worst
 /// the whole 288 KiB record each, 18 MiB).
@@ -669,6 +683,70 @@ priv fn vt_push_new(g: u64, c: u64, node: u64) {
     }
 }
 
+/// Keeps `node`, whose job carrier `c` just started, for a later fork; a node with a packet
+/// longer than `JOB_INLINE` is freed. `c` collects [[VT_SPARE_BATCH]] nodes on a list of its own,
+/// then links them onto `VTG_SPARE` with one CAS, or frees them when that holds [[VT_SPARE_MAX]].
+/// Freed one by one they would go back to the allocator of the thread that forked them, from
+/// another thread: glibc then shares its arena's first line between the forker and every carrier
+/// (Linux arm64, 100,000 forks at 8 carriers: 36 ms, and 24 ms with the frees kept off the arena).
+@overflow(wrap)
+priv fn vt_node_keep(g: u64, c: u64, node: u64) {
+    if rt_load_u64(node, BLK_NODE_PAY) > JOB_INLINE { return rt_free(node) }
+    let head: u64 = rt_load_u64(c, C_SPARE);
+    rt_store_u64(node, BLK_NODE_NEXT, head);
+    if head == 0u64 { rt_store_u64(c, C_SPARE_TAIL, node) }
+    rt_store_u64(c, C_SPARE, node);
+    let n: u64 = rt_load_u64(c, C_SPARE_N) + 1u64;
+    rt_store_u64(c, C_SPARE_N, n);
+    if n < VT_SPARE_BATCH { return }
+    rt_store_u64(c, C_SPARE, 0u64);
+    rt_store_u64(c, C_SPARE_N, 0u64);
+    let tail: u64 = rt_load_u64(c, C_SPARE_TAIL);
+    let old: u64 = std.rt.atomic_load_at<u64>(g + VTG_SPARE, std.sync.Ordering.Relaxed);
+    while (old >> 48u64) + n <= VT_SPARE_MAX {
+        rt_store_u64(tail, BLK_NODE_NEXT, old & VT_IN_PTR);
+        let (seen, won): (u64, bool) = std.rt.atomic_cas_at<u64>(g + VTG_SPARE, old, node | (((old >> 48u64) + n) << 48u64), std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if won { return }
+        old = seen
+    }
+    rt_store_u64(tail, BLK_NODE_NEXT, 0u64);
+    let cur: u64 = node;
+    while cur != 0u64 {
+        let next: u64 = rt_load_u64(cur, BLK_NODE_NEXT);
+        rt_free(cur);
+        cur = next
+    }
+}
+
+/// A kept node for a fork whose packet fits `JOB_INLINE`, `0` for none. One thread pops at a time
+/// (`VTG_SPARE_LOCK`, tried once: a second forker allocates), so the node it read the next link
+/// from cannot leave and come back under it; pushes need no lock.
+@overflow(wrap)
+priv fn vt_node_take(g: u64) -> u64 {
+    if std.rt.atomic_load_at<u64>(g + VTG_SPARE, std.sync.Ordering.Relaxed) == 0u64
+        || !std.rt.atomic_cas_at<u32>(g + VTG_SPARE_LOCK, 0u32, 1u32, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1
+    {
+        return 0u64
+    }
+    let old: u64 = std.rt.atomic_load_at<u64>(g + VTG_SPARE, std.sync.Ordering.SeqCst);
+    let node: u64 = loop {
+        let node: u64 = old & VT_IN_PTR;
+        if node == 0u64 { break 0u64 }
+        let (seen, won): (u64, bool) = std.rt.atomic_cas_at<u64>(g + VTG_SPARE, old, rt_load_u64(node, BLK_NODE_NEXT) | (((old >> 48u64) - 1u64) << 48u64), std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if won { break node }
+        old = seen
+    };
+    std.rt.atomic_store_at<u32>(g + VTG_SPARE_LOCK, 0u32, std.sync.Ordering.SeqCst);
+    node
+}
+
+/// How many job nodes wait on the shared stack for the next forks ([[vt_node_keep]]).
+@overflow(wrap)
+pub fn vt_spare_nodes() -> u64 {
+    let g: u64 = vt_page_loaded();
+    if g == 0u64 { 0u64 } else { std.rt.atomic_load_at<u64>(g + VTG_SPARE, std.sync.Ordering.SeqCst) >> 48u64 }
+}
+
 /// Moves carrier `c`'s inbox to the tail of its FIFO of unstarted jobs, oldest first (queue
 /// lock held, by `c` or by a thief). Three waiting jobs make a burst (`C_HOLD`, [[vt_next]]):
 /// two may be a pair that talks. A taken node belongs to the taker alone: a pusher reads only
@@ -819,7 +897,7 @@ priv fn vt_next(g: u64, c: u64) -> u64 {
             std.rt.atomic_store_at<u64>(c + C_BUSY, 0u64, std.sync.Ordering.SeqCst);
             continue
         }
-        rt_free(node);
+        vt_node_keep(g, c, node);
         std.rt.atomic_store_at<u64>(c + C_LIVE, rt_load_u64(c, C_LIVE) + 1u64, std.sync.Ordering.Relaxed);
         rt_store_u64(made, VT_HOME, c);
         break made
@@ -1104,7 +1182,8 @@ pub fn vt_fork(live: u64, code: u64, env: u64, pay: u64) -> bool {
     for k: u64 in 0u64..n {
         let c: u64 = g + VTG_CARRIER0 + ((home + k) % n) * VT_CARRIER_BYTES;
         if vt_carrier_up(c) {
-            let node: u64 = blocking_node_new(live, code, env, pay);
+            let spare: u64 = if pay <= JOB_INLINE { vt_node_take(g) } else { 0u64 };
+            let node: u64 = if spare == 0u64 { blocking_node_new(live, code, env, pay) } else { blocking_node_fill(spare, live, code, env, pay) };
             if node == 0u64 { return false }
             vt_push_new(g, c, node);
             return true
