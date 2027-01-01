@@ -43,6 +43,7 @@ priv const VT_REQ_SLEEP: u64 = 3u64;
 /// - `VT_STARTED`: `0` until the first [[vt_resume]] enters the start context.
 /// - `VT_CJB`: the carrier registers it switches back to, its own `VT_CARRIER_JB` or those of the
 ///   vthread that handed it the thread ([[vt_switch_to]]).
+/// - `VT_JMP_FNS`: the addresses of `_setjmp` and `_longjmp`, for [[vt_switch_to]]'s one call.
 priv const VT_CODE: u64 = 0u64;
 priv const VT_ENV: u64 = 8u64;
 priv const VT_LIVE: u64 = 16u64;
@@ -64,6 +65,7 @@ priv const VT_SAVED_WORDS: u64 = 14u64;
 priv const VT_ENV_CAP: u64 = 240u64;
 priv const VT_STARTED: u64 = 248u64;
 priv const VT_CJB: u64 = 256u64;
+priv const VT_JMP_FNS: u64 = 264u64;
 /// Saved registers, the carrier's while the vthread runs and the vthread's while it does not.
 /// 512 bytes each covers the largest `jmp_buf` (312 bytes on Linux arm64).
 priv const VT_CARRIER_JB: u64 = 1024u64;
@@ -189,6 +191,16 @@ priv shareable extern service VtJmpSys {
     fn jump(buf: u64, value: i32) = "_longjmp";
 }
 
+/// `_setjmp` and `_longjmp` by address, for the one call site [[vt_switch_to]] reaches both from.
+@target(os: "linux", os: "macos")
+priv shareable extern service VtJmpAddr {
+    @c_symbol("_setjmp") fn save() -> std.ffi.CFn<u64>;
+    @c_symbol("_longjmp") fn jump() -> std.ffi.CFn<u64>;
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service VtJmpCall { @indirect fn call(fp: u64, buf: u64, value: u64) -> u64; }
+
 @target(os: "linux", os: "macos")
 priv shareable extern service VtEntrySys {
     @c_symbol("blood_rt_vt_entry") fn entry() -> std.ffi.CFn<u64>;
@@ -234,6 +246,8 @@ pub fn vt_new(code: u64, env: u64, pay: u64, live: u64) -> u64 {
     let _ = provide { RtSys } { RtSys.mprotect(rec + VT_HEADER_BYTES, VT_GUARD_BYTES, 0) }
     rt_store_u64(rec, VT_BYTES_OFF, bytes)
     rt_store_u64(rec, VT_ENV_CAP, env_cap)
+    rt_store_u64(rec, VT_JMP_FNS, std.ffi.CFn.raw(provide { VtJmpAddr } { VtJmpAddr.save() }))
+    rt_store_u64(rec, VT_JMP_FNS + 8u64, std.ffi.CFn.raw(provide { VtJmpAddr } { VtJmpAddr.jump() }))
     vt_arm(rec, code, env, pay, live)
     let ctx = rec + VT_SELF_CTX
     let _ = provide { VtCtxSys } { VtCtxSys.get(ctx) }
@@ -358,8 +372,18 @@ priv fn vt_switch_to(rec: u64, next: u64) {
     vt_tls_exchange(rec);
     vt_tls_exchange(next);
     rt_store_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR, next);
-    if provide { VtJmpSys } { VtJmpSys.save(rec + VT_SELF_JB) } == 0i32 {
-        provide { VtJmpSys } { VtJmpSys.jump(next + VT_SELF_JB, 1i32) }
+    // One call instruction saves `rec` (`i == 0`), then jumps to `next`: `_longjmp` returns to
+    // where `next` called `_setjmp`, and from this one site that is the return address the CPU
+    // predicts (7 ns a round trip on `w4` pingpong). The functions come from a table in the
+    // record and the index counts up, or LLVM splits the call in two. Nothing set between the
+    // two calls is read after the loop: `_longjmp` restores the registers of the first.
+    // shortcut: leans on the loop keeping one call site, drop it with the switch intrinsic.
+    let i: u64 = 0u64;
+    loop {
+        let buf: u64 = rec + VT_SELF_JB + (next - rec) * i;
+        let back: u64 = provide { VtJmpCall } { VtJmpCall.call(rt_load_u64(rec, VT_JMP_FNS + (i << 3u64)), buf, 1u64) };
+        i += 1u64;
+        if back & 0xFFFF_FFFFu64 != 0u64 { break }
     }
 }
 
