@@ -386,6 +386,12 @@ pub fn vt_pinned_parks() -> u64 {
     if g == 0u64 { 0u64 } else { std.rt.atomic_load_at<u64>(g + VTG_PINNED, std.sync.Ordering.Relaxed) }
 }
 
+/// Vthreads parked in the wait table right now, across the process.
+pub fn vt_parked_waiters() -> u64 {
+    let g: u64 = vt_page_loaded();
+    if g == 0u64 { 0u64 } else { std.rt.atomic_load_at<u64>(g + VTG_WAITERS, std.sync.Ordering.SeqCst) }
+}
+
 @inline
 @overflow(wrap)
 priv fn vt_bucket(g: u64, addr: u64) -> u64 {
