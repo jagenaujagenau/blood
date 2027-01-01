@@ -780,6 +780,17 @@ pub fn blocking_wait(live: u64, cell: u64, cap: u64) {
         pool_wait_check_trap(live, cell);
         return ()
     }
+    // A thread that is not a vthread looks a few more times before it registers as a waiter:
+    // once it has, every job that ends pays a futex wake for it, whichever job it waits for.
+    if task_tls_read(TLS_VT_CUR) == 0u64 {
+        for spins: u64 in 0u64..SPIN_SCANS {
+            pool_spin_pause(spins);
+            if pool_waited(live, cell, cap) {
+                pool_wait_check_trap(live, cell);
+                return ()
+            }
+        }
+    }
     let page: u64 = pool_at(0);
     let _ = std.rt.atomic_fetch_add_at<u32>(page + BLK_WAITERS_OFF, 1, std.sync.Ordering.SeqCst);
     loop {
