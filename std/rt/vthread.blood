@@ -711,7 +711,8 @@ priv fn vt_waiting(c: u64) -> u64 {
     std.rt.atomic_load_at<u64>(c + C_NEW_N, std.sync.Ordering.SeqCst) + (std.rt.atomic_load_at<u64>(c + C_INBOX, std.sync.Ordering.SeqCst) >> 48u64)
 }
 
-/// Gets one more carrier looking for unstarted jobs, unless one already looks: wakes a sleeping
+/// Gets one more carrier looking for unstarted jobs, unless one already looks or naps
+/// (`VTG_WATCH`: it looks again by itself, and a thief that just found nothing says another would too): wakes a sleeping
 /// carrier or starts one that never ran, one that hosts no vthread first. For an `offer`
 /// ([[vt_next]]) it gets `want` carriers, one for each offered job, and only ones that host no
 /// vthread, whoever else looks: no other carrier takes an offered job ([[vt_steal]]). Called whenever a job comes to wait behind a running
@@ -720,7 +721,12 @@ priv fn vt_waiting(c: u64) -> u64 {
 /// every caller here queues first and reads `VTG_SPIN` second, so one of the two sees the other.
 @overflow(wrap)
 priv fn vt_wake_thief(g: u64, want: u64, offer: bool) {
-    if !offer && std.rt.atomic_load_at<u64>(g + VTG_SPIN, std.sync.Ordering.SeqCst) != 0u64 { return }
+    if !offer
+        && (std.rt.atomic_load_at<u64>(g + VTG_SPIN, std.sync.Ordering.SeqCst) != 0u64
+            || std.rt.atomic_load_at<u64>(g + VTG_WATCH, std.sync.Ordering.SeqCst) != 0u64)
+    {
+        return
+    }
     let need: u64 = want;
     let n: u64 = rt_load_u64(g, VTG_CARRIERS);
     if std.rt.atomic_load_at<u64>(g + VTG_PARKED, std.sync.Ordering.SeqCst) == 0u64
