@@ -263,36 +263,49 @@ pub fn vt_new(code: u64, env: u64, pay: u64, live: u64) -> u64 {
     rec
 }
 
+/// Saves the running vthread `rec`'s word `cur` in its slot and returns the word to install: the
+/// carrier's, which the slot held, or `next`'s when `next` takes the thread (its slot then holds
+/// the carrier's).
 @inline
 @overflow(wrap)
-priv fn vt_swap_tls(tls: u64, off: u64, rec: u64, slot: u64) {
-    let cur: u64 = rt_load_u64(tls, off);
-    rt_store_u64(tls, off, rt_load_u64(rec, VT_SAVED + (slot << 3u64)));
-    rt_store_u64(rec, VT_SAVED + (slot << 3u64), cur)
+priv fn vt_swap_word(cur: u64, rec: u64, next: u64, slot: u64) -> u64 {
+    let kept: u64 = rt_load_u64(rec, VT_SAVED + (slot << 3u64));
+    rt_store_u64(rec, VT_SAVED + (slot << 3u64), cur);
+    if next == 0u64 { return kept }
+    let theirs: u64 = rt_load_u64(next, VT_SAVED + (slot << 3u64));
+    rt_store_u64(next, VT_SAVED + (slot << 3u64), kept);
+    theirs
+}
+
+@inline
+@overflow(wrap)
+priv fn vt_swap_tls(tls: u64, off: u64, rec: u64, next: u64, slot: u64) {
+    rt_store_u64(tls, off, vt_swap_word(rt_load_u64(tls, off), rec, next, slot))
 }
 
 /// Exchanges the task words in this thread's [[RtTls]] (and `STATE_ACTIVE_SCOPE`) with the ones
 /// saved in `rec`: the words a blocking worker sets around a job, plus `TLS_EXPORT_DEPTH` (a
-/// vthread only switches at its baseline depth). Called on both sides of every switch.
+/// vthread only switches at its baseline depth). Called on both sides of a switch through the
+/// carrier. With `next`, running `rec` hands the thread to `next` instead: `rec`'s words are
+/// saved, `next`'s installed, and the carrier's move from `rec`'s slots to `next`'s.
+@inline
 @overflow(wrap)
-priv fn vt_tls_exchange(rec: u64) {
+priv fn vt_tls_exchange(rec: u64, next: u64 = 0u64) {
     let tls: u64 = rt_tls_addr<RtTls>();
-    vt_swap_tls(tls, TLS_POOL_RUN_HEAD, rec, 0u64);
-    vt_swap_tls(tls, TLS_PENDING_BOX, rec, 1u64);
-    vt_swap_tls(tls, TLS_PENDING_DROP, rec, 2u64);
-    vt_swap_tls(tls, TLS_CANCEL_CELL, rec, 3u64);
-    vt_swap_tls(tls, TLS_CANCEL_HUB, rec, 4u64);
-    vt_swap_tls(tls, TLS_MASK_DEPTH, rec, 5u64);
-    vt_swap_tls(tls, TLS_CONT_STATE, rec, 6u64);
-    vt_swap_tls(tls, TLS_JOB_ID, rec, 7u64);
-    vt_swap_tls(tls, TLS_POOL_ROOT_TAG, rec, 8u64);
-    vt_swap_tls(tls, TLS_CANCEL_WAIT, rec, 9u64);
-    vt_swap_tls(tls, std.sync.TLS_EXPORT_DEPTH, rec, 10u64);
-    vt_swap_tls(tls, TLS_STACK_LO, rec, 12u64);
-    vt_swap_tls(tls, TLS_STACK_HI, rec, 13u64);
-    let scope: u64 = rt_state_get(STATE_ACTIVE_SCOPE);
-    rt_state_set(STATE_ACTIVE_SCOPE, rt_load_u64(rec, VT_SAVED + 88u64));
-    rt_store_u64(rec, VT_SAVED + 88u64, scope)
+    vt_swap_tls(tls, TLS_POOL_RUN_HEAD, rec, next, 0u64);
+    vt_swap_tls(tls, TLS_PENDING_BOX, rec, next, 1u64);
+    vt_swap_tls(tls, TLS_PENDING_DROP, rec, next, 2u64);
+    vt_swap_tls(tls, TLS_CANCEL_CELL, rec, next, 3u64);
+    vt_swap_tls(tls, TLS_CANCEL_HUB, rec, next, 4u64);
+    vt_swap_tls(tls, TLS_MASK_DEPTH, rec, next, 5u64);
+    vt_swap_tls(tls, TLS_CONT_STATE, rec, next, 6u64);
+    vt_swap_tls(tls, TLS_JOB_ID, rec, next, 7u64);
+    vt_swap_tls(tls, TLS_POOL_ROOT_TAG, rec, next, 8u64);
+    vt_swap_tls(tls, TLS_CANCEL_WAIT, rec, next, 9u64);
+    vt_swap_tls(tls, std.sync.TLS_EXPORT_DEPTH, rec, next, 10u64);
+    vt_swap_tls(tls, TLS_STACK_LO, rec, next, 12u64);
+    vt_swap_tls(tls, TLS_STACK_HI, rec, next, 13u64);
+    rt_state_set(STATE_ACTIVE_SCOPE, vt_swap_word(rt_state_get(STATE_ACTIVE_SCOPE), rec, next, 11u64))
 }
 
 /// Runs vthread `rec` on this thread until it parks or finishes; `true` once it has finished.
@@ -369,8 +382,7 @@ priv fn vt_switch_to(rec: u64, next: u64) {
     let c: u64 = rt_load_u64(rec, VT_HOME);
     std.rt.atomic_store_at<u64>(c + C_HANDOFFS, rt_load_u64(c, C_HANDOFFS) + 1u64, std.sync.Ordering.Relaxed);
     rt_store_u64(next, VT_CJB, rt_load_u64(rec, VT_CJB));
-    vt_tls_exchange(rec);
-    vt_tls_exchange(next);
+    vt_tls_exchange(rec, next);
     rt_store_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR, next);
     // One call instruction saves `rec` (`i == 0`), then jumps to `next`: `_longjmp` returns to
     // where `next` called `_setjmp`, and from this one site that is the return address the CPU
