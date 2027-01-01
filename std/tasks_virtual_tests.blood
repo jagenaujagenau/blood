@@ -19,13 +19,18 @@ test "VirtualTasks: 10,000 vthreads blocked in recv on their own channels all wa
     let virt = std.sync.Atomic.new<u64>(0u64)
     provide { Tasks = std.tasks.VirtualTasks } {
         scope {
+            // Joined, not forgotten: a scope cancels unjoined tasks when its body ends, and a
+            // task cancelled on its way into `recv` answers `None` beside a sent value.
+            let jobs: Vec<Task<(), NoError>> = Vec.with_capacity(n)
             for i in 0..n {
-                task_forget(fork {
+                let job: Task<(), NoError> = fork {
                     let _ = virt.fetch_add(vt_on_vthread(), std.sync.Ordering.Relaxed)
                     let _ = sum.fetch_add(vt_recv_or(chans[i], 0u64), std.sync.Ordering.Relaxed)
-                })
+                }
+                jobs.push_linear(move job)
             }
             for i in 0..n { assert chans[i].send(i + 1u64).is_ok() }
+            for job in move jobs { let _ = Task.join(move job) }
         }
     }
     assert sum.load(std.sync.Ordering.Relaxed) == n * (n + 1u64) / 2u64
@@ -204,4 +209,88 @@ test "VirtualTasks: a backtrace inside a vthread walks the vthread's stack" {
         }
         assert first >= 2 && second >= 2
     }
+}
+
+/// The carrier a job starts on when its forker, a vthread, forks it and then parks in `recv`.
+priv fn vt_child_carrier() -> u64 needs { Tasks } {
+    let ch = std.sync.Channel.new<u64>(1u64)
+    let got: u64 = scope {
+        let job: Task<(), NoError> = fork { let _ = ch.send(std.rt.vt_carrier()) }
+        let at: u64 = ch.recv() ?? std.rt.VT_MAX_CARRIERS
+        let _ = Task.join(move job)
+        at
+    }
+    std.sync.Channel.release<u64>(move ch)
+    got
+}
+
+@timeout(ms: 30000)
+test "VirtualTasks: a job a vthread forks and then waits for starts on that vthread's carrier" {
+    if vt_unsupported() { return }
+    provide { Tasks = std.tasks.VirtualTasks } {
+        let same: u64 = scope {
+            (fork {
+                let mine: u64 = std.rt.vt_carrier()
+                let same: u64 = 0u64
+                for _ in 0..64u64 { if vt_child_carrier() == mine { same += 1u64 } }
+                same
+            }).join_ok()
+        }
+        // Most, not all 64: an idle carrier takes a job whose forker keeps running for 100 us.
+        assert same > 32u64
+    }
+}
+
+/// Runs for `ns` without parking.
+priv fn vt_burn(ns: u64) {
+    let until: u64 = std.rt.monotonic_ns() + ns
+    loop { if std.rt.monotonic_ns() >= until { break () } }
+}
+
+@timeout(ms: 30000)
+test "VirtualTasks: jobs forked behind a running vthread start on other carriers" {
+    if vt_unsupported() { return }
+    let seen = std.sync.Atomic.new<u64>(0u64)
+    let width = std.sync.Atomic.new<u64>(0u64)
+    provide { Tasks = std.tasks.VirtualTasks } {
+        width.store(Tasks.width(), std.sync.Ordering.Relaxed)
+        scope {
+            let jobs: Vec<Task<(), NoError>> = Vec.with_capacity(8u64)
+            for _ in 0..8u64 {
+                let job: Task<(), NoError> = fork {
+                    let _ = seen.fetch_or(1u64 << std.rt.vt_carrier(), std.sync.Ordering.Relaxed)
+                    vt_burn(2_000_000u64)
+                }
+                jobs.push_linear(move job)
+            }
+            for job in move jobs { let _ = Task.join(move job) }
+        }
+    }
+    let mask: u64 = seen.load(std.sync.Ordering.Relaxed)
+    assert mask != 0u64
+    // More than one carrier ran them: one carrier alone would run the eight one after another.
+    assert width.load(std.sync.Ordering.Relaxed) < 2u64 || mask & (mask - 1u64) != 0u64
+}
+
+@timeout(ms: 30000)
+test "VirtualTasks: a vthread stays on its carrier across parks" {
+    if vt_unsupported() { return }
+    let ch = std.sync.Channel.new<u64>(1u64)
+    provide { Tasks = std.tasks.VirtualTasks } {
+        let moved: u64 = scope {
+            let job = fork {
+                let home: u64 = std.rt.vt_carrier()
+                let moved: u64 = 0u64
+                for _ in 0..200u64 {
+                    let _ = vt_recv_or(ch, 0u64)
+                    if std.rt.vt_carrier() != home { moved += 1u64 }
+                }
+                moved
+            }
+            for i in 0..200u64 { assert ch.send(i).is_ok() }
+            job.join_ok()
+        }
+        assert moved == 0u64
+    }
+    std.sync.Channel.release<u64>(move ch)
 }

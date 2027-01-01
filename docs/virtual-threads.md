@@ -88,44 +88,49 @@ One state word per record, moved only by CAS, says who owns the vthread: `New`, 
 `Running`, `Parked`, `Done`. A waker, a timer and the parker's own re-read all race for a parked
 vthread with a CAS out of `Parked`, so it is queued once.
 
-A carrier keeps up to 64 finished records. A fork placed there reuses one, with no system call
-and warm pages. Past 64, a finished record is unmapped.
+A carrier keeps up to 64 finished records. A job it starts reuses one, with no system call and
+warm pages. Past 64, a finished record is unmapped.
+
+### Placement
+
+`vt_fork` queues a job, unstarted, on the forker's carrier (the first one for a thread that is
+not a vthread). The carrier that starts it gives it a record and keeps it (rule 1). An idle
+carrier takes unstarted jobs only: half of those behind a running vthread, or a lone one after
+that run has lasted 100 us, so a pair that talks over a channel shares a carrier (`w4` pingpong
+p50 0.25 us, 0.33 us apart). A carrier that hosts a vthread offers a burst (three forked jobs
+or more) to empty carriers for 100 us: two vthreads that both want to run would share it for
+good.
 
 ### Rules
 
-1. **A vthread never migrates.** It runs only on its home carrier, which `vt_fork` picks
-   round-robin. LLVM treats `llvm.threadlocal.address` as `readnone`, so a frame that read a TLS
+1. **A vthread never migrates.** It runs only on the carrier that started it. LLVM treats `llvm.threadlocal.address` as `readnone`, so a frame that read a TLS
    address before a park may reuse it after. On the home carrier that address is still right.
    `shortcut: no work stealing of started vthreads, revisit once the compiler reloads TLS after a suspend point (compiler/bir/suspends.blood already finds them).`
 2. **Only the home carrier resumes a vthread.** A waker marks the vthread runnable and pushes it to
    the home queue. The home carrier is busy running the parking vthread until the switch
    completes, so a wake that races the switch cannot run the vthread on two stacks.
-3. **A switch saves the task's TLS words and restores the carrier's.** The list is what the
-   blocking worker sets around `JobSys.run` (`std/rt/blocking.blood`): `TLS_POOL_RUN_HEAD`,
-   `TLS_PENDING_BOX`, `TLS_PENDING_DROP`, `TLS_CANCEL_CELL`, `TLS_CANCEL_HUB`, `TLS_MASK_DEPTH`,
-   `TLS_CONT_STATE`, `TLS_JOB_ID`, `TLS_POOL_ROOT_TAG`, `TLS_CANCEL_WAIT`, `TLS_EXPORT_DEPTH`,
-   plus `STATE_ACTIVE_SCOPE`, and `TLS_STACK_LO`/`TLS_STACK_HI` preset to the vthread's own stack so
+3. **A switch saves the task's TLS words and restores the carrier's.** The list (`vt_tls_exchange`) is
+   what the blocking worker sets around `JobSys.run` (`std/rt/blocking.blood`), plus
+   `STATE_ACTIVE_SCOPE`, and `TLS_STACK_LO`/`TLS_STACK_HI` preset to the vthread's own stack so
    a backtrace walks it. Per-thread `@budget` cells are not in the list.
 4. **A vthread that cannot switch safely pins its carrier.** The park falls through to the OS
    futex, exactly as today. It pins when it is inside an `@export` frame it entered itself
    (`TLS_EXPORT_DEPTH` above its baseline, or a `Mutex` linked there in `TLS_HELD_MUTEX`), or has
-   live arena memory (`STATE_ARENA_WM` above its baseline). Loom pins on native frames for the
-   same reason. `std.rt.vt_pinned_parks()` counts these parks.
+   live arena memory (`STATE_ARENA_WM` above its baseline). `std.rt.vt_pinned_parks()` counts these parks.
 
-   Holding a `Mutex` does not pin. The first design pinned on `TLS_HELD_MUTEX`, but that word is
-   linked only inside `@export` frames, so it does not see an ordinary held `Mutex`. A sibling on
-   the same carrier then found the lock owned by its own OS thread and trapped as a same-thread
-   deadlock (measured). Instead a `std.sync` lock taken on a vthread is owned by the vthread
-   record, not the OS thread. The holder parks like any vthread, and a sibling that wants the lock
-   parks behind it. The runtime's own locks keep the OS thread as owner and always park the OS
-   thread.
+   Holding a `Mutex` does not pin. `TLS_HELD_MUTEX` is linked only inside `@export` frames, so a
+   pin on it missed an ordinary held `Mutex`, and a sibling on the carrier trapped as a
+   same-thread deadlock (measured). A `std.sync` lock taken on a vthread is owned by the vthread
+   record, not the OS thread, so a sibling that wants it parks behind the holder. The runtime's
+   own locks keep the OS thread as owner and always park it.
 5. **Park and wake follow futex rules.** A park registers in a bucket of the wait table under the
    bucket lock, bumps the global waiter count (`SeqCst`), then re-reads the word and returns at
    once if it changed. A wake issues a `SeqCst` fence and reads the waiter count before it looks
    at a bucket. A spurious return is allowed, as with a futex.
    `wake_one` wakes a parked vthread if there is one, else an OS waiter. `wake_all` wakes both.
    An OS futex wait counts itself per table slot, so a wake with no OS waiter skips the system
-   call. With two or more carriers a vthread spins briefly for a channel peer before it parks.
+   call. With two or more carriers a vthread spins briefly for a channel peer before it parks,
+   unless its own carrier has work queued.
    A timed park also sits on its carrier's timer list, and an idle carrier spins briefly, then
    sleeps until the nearest deadline.
    A pinned park blocks every vthread homed on that carrier until it returns. Inside an `@export`
@@ -166,10 +171,7 @@ thread. Nothing in the scope, box or cancel code changes.
 
 1. Stack switch: `vt_new`, `vt_resume`, `vt_suspend`. Done; `std/rt/vthread_tests.blood`.
 2. Carriers, run queues, park, wake and sleep hooks, `vt_fork`, and the `VirtualTasks` layer.
-   Done; `std/tasks_virtual_tests.blood` (10,000 vthreads blocked on channels, 1,000 overlapping
-   sleeps, joins from a vthread and from the main thread, nested scopes, cancel waking a parked
-   `recv`, a `Mutex` held across a park, a trapping job) and the arena pin test in
-   `std/rt/vthread_tests.blood`.
+   Done; `std/tasks_virtual_tests.blood` and the arena pin test in `std/rt/vthread_tests.blood`.
 3. A `blood-virtual` variant in `bench/scheduler-eval` for `w3`, `w4`, `w5` and `w8`, measured
    against `blood-pool` and Go.
 4. Linux (arm64 and x86-64 under Docker) layout check and tests.

@@ -2395,8 +2395,9 @@ pub layer std.rt.OffPoolTasks: Tasks {
 /// scope like a blocking job); only where a fork runs differs ([[std.rt.vt_fork]]).
 ///
 /// What it does not do:
-/// - A vthread stays on the carrier it was placed on (round-robin), so CPU-bound vthreads on one
-///   carrier run one after another and are never stolen. Use [[PoolTasks]] for compute.
+/// - A vthread stays on the carrier that started it, so CPU-bound vthreads on one carrier run one
+///   after another. Only a job that has not started moves to an idle carrier. Use [[PoolTasks]]
+///   for compute.
 /// - A blocking system call (files, sockets, FFI) blocks its carrier and every vthread on it.
 /// - A park inside an `@export` frame the vthread entered, or with live `std.mem.Arena` memory,
 ///   pins: it blocks the carrier like a system call.
