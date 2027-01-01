@@ -73,7 +73,6 @@ test "VirtualTasks: join from the main thread and from a vthread, with a nested 
             let plain = fork { 7u64 }
             outer.join_ok() + plain.join_ok()
         }
-        // 10 + 1, 20 + 1, the outer's own 1, and 7.
         assert total == 40u64
     }
 }
@@ -87,8 +86,6 @@ test "VirtualTasks: a scope cancel wakes a vthread parked in recv" {
         let got: u64 = scope {
             let tok = scope_token()
             let t = fork { vt_recv_or(ch, 99u64) + vt_on_vthread() }
-            // The count is process-wide, so a parallel test can end this wait early; the answer is
-            // the same either way, since a cancelled recv answers closed whether or not it parked.
             while std.rt.vt_parked_waiters() == 0u64 { std.rt.spin_loop_hint() }
             tok.cancel()
             t.join_ok()
@@ -104,8 +101,6 @@ test "VirtualTasks: a Mutex held across a park stays owned by its vthread" {
     let m = std.sync.Mutex.new<u64>(0u64)
     let virt = std.sync.Atomic.new<u64>(0u64)
     provide { std.sys.Clock.Live, Tasks = std.tasks.VirtualTasks } {
-        // More vthreads than carriers, so some share one: a sibling must wait for the lock, not
-        // trap as a same-thread deadlock.
         scope {
             for _ in 0..n {
                 task_forget(fork {

@@ -586,7 +586,6 @@ priv fn vt_carrier_up(c: u64) -> bool {
 @overflow(trap)
 pub fn vt_fork(live: u64, code: u64, env: u64, pay: u64) -> bool {
     if std.os.target() is .Windows | .Wasm { return false }
-    // Joins and scope exits reach `blocking_wait` through the pool page's hook, so it must exist.
     let g: u64 = if pool_page() == 0u64 { 0u64 } else { vt_page_ensure() };
     if g == 0u64 { return false }
     let n: u64 = rt_load_u64(g, VTG_CARRIERS);
@@ -606,10 +605,8 @@ pub fn vt_fork(live: u64, code: u64, env: u64, pay: u64) -> bool {
     false
 }
 
-/// Hands request `op` to the vthread runtime through [[enter_blocking]], a call the compiler
-/// treats as a runtime boundary, and the page's hook behind it. So a wait or a wake
-/// in code that never forks a vthread neither links this runtime nor counts as reaching the
-/// host. Whether the runtime handled it.
+/// Hands request `op` to the vthread runtime through [[enter_blocking]] and the page's hook behind
+/// it. Whether the runtime handled it.
 @inline
 priv fn vt_call(op: u64, a0: u64, a1: u64, a2: u64) -> bool {
     task_tls_write(TLS_VT_ARG0, a0);

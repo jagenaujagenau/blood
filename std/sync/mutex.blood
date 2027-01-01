@@ -305,9 +305,6 @@ priv fn mutex_lock_slow_inner(state_a: u64, owner_a: u64, initial: u32, hint: bo
             if retry_ns == 0 {
                 mutex_park(state_a, suspendable);
             } else {
-                // A runtime lock hides the vthread from the timed park, so it parks the OS thread
-                // ([[mutex_park]]). `park_u32_timeout_raw` is no runtime boundary to the compiler, so calling
-                // it here would charge its host reach to every package that locks a `Mutex`.
                 let vt = if suspendable { 0u64 } else { std.rt.tls_get(std.rt.TLS_VT_CUR) };
                 if vt != 0u64 { std.rt.tls_set(std.rt.TLS_VT_CUR, 0u64) }
                 std.rt.park_u32_timeout(state_a, MUTEX_LOCKED_CONTENDED, retry_ns);

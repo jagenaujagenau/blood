@@ -10549,8 +10549,7 @@ pub fn pool_block_hint() {
     };
 }
 
-/// Runs a pending vthread request ([[vt_call]]) through the hook on [[ROOT_VT_PAGE]]. The hook is
-/// a closure run by `JobSys.run`, so this file holds no call into `std/rt/vthread.blood`. With no
+/// Runs a pending vthread request ([[vt_call]]) through the hook on [[ROOT_VT_PAGE]]. With no
 /// page there is no vthread runtime, and the request is answered "not handled".
 @overflow(wrap)
 priv fn vt_hook_dispatch() {

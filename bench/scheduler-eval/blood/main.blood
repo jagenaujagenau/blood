@@ -37,8 +37,6 @@ fn run_checked(workload: str, layer: str, threads: u64, arg: str) -> u8 needs { 
     // and so any width shrink applied during lazy creation is reported accurately.
     let tail = run(workload, head, threads, arg) ?? return 2
     let width = std.tasks.Tasks.width()
-    // Both layers take their width from BLOOD_THREADS; a mismatch would mislabel every row (except w10,
-    // which deliberately runs under a tight CPUQuota / TasksMax where active pacing shrinks width).
     if layer != "" && workload != "w10" && width != threads {
         std.sys.Stdio.eprintln("scheduler-eval: $layer width $width, wanted $threads (set BLOOD_THREADS=$threads)")
         return 2
