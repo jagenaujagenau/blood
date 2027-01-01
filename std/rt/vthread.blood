@@ -262,7 +262,8 @@ priv fn vt_page_ensure() -> u64 {
     if have != 0u64 { return have }
     let got: u64 = provide { RtSys } { RtSys.mmap(0u64, VT_PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64) };
     if got == 0u64 || got == MAP_FAILED { return 0u64 }
-    let cpus: u64 = cpu_count();
+    let limit: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), std.sync.Ordering.Acquire);
+    let cpus: u64 = if limit != 0u64 { limit } else { cpu_count() };
     rt_store_u64(got, VTG_CARRIERS, if cpus == 0u64 { 1u64 } else if cpus > VT_MAX_CARRIERS { VT_MAX_CARRIERS } else { cpus });
     rt_store_u64(got, VTG_HOOK, rt_job_parts_fn(|| -> () { vt_hook_run() }).0);
     let (old, won): (u64, bool) = std.rt.atomic_cas_at<u64>(root_at(ROOT_VT_PAGE), 0u64, got, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
@@ -271,9 +272,9 @@ priv fn vt_page_ensure() -> u64 {
     old
 }
 
-/// How many carriers run vthreads: the CPU count, at most [[VT_MAX_CARRIERS]]. Where vthreads
-/// cannot run (Windows, Wasm, or no runtime page) it is [[blocking_width]], the pool forks fall
-/// back to.
+/// How many carriers run vthreads: `BLOOD_THREADS` when set, as for `PoolTasks`, else the CPU
+/// count, at most [[VT_MAX_CARRIERS]]. Where vthreads cannot run (Windows, Wasm, or no runtime
+/// page) it is [[blocking_width]], the pool forks fall back to.
 pub fn vt_width() -> u64 {
     let g: u64 = if std.os.target() is .Windows | .Wasm { 0u64 } else { vt_page_ensure() };
     if g == 0u64 { blocking_width() } else { rt_load_u64(g, VTG_CARRIERS) }
