@@ -1,9 +1,10 @@
 # scheduler-eval
 
 Eight workloads that load a task scheduler the way real programs do, written once per language
-with the same work and the same checksum: Blood under `std.tasks.PoolTasks`, Go, Rust (Rayon and
-Tokio, plus a `std::thread` flavor), and C with pthreads. The suite records where Blood's scheduler
-stands today, including the rows it loses and the row that never finishes.
+with the same work and the same checksum: Blood under `std.tasks.PoolTasks` and
+`std.tasks.VirtualTasks`, Go, Rust (Rayon and Tokio, plus a `std::thread` flavor), and C with
+pthreads. The suite records where Blood's scheduler
+stands today, including the rows it loses.
 
 It is opt-in: the Blood package is not a workspace member, and no CI job runs it.
 
@@ -41,11 +42,17 @@ before `--`, and pass runner options after `--`.
 | `1` | A run printed a wrong digest or an invalid result, or crashed |
 | `2` | Usage error |
 
-Today the suite exits 3, because of the `w5` row described below.
-
 The Blood sources are copied to `--bin-dir` before building, so the compiler sees a standalone
 package and links the standard library it shipped with. `$BLOOD_DB` names the store for that
 build; without it the runner makes a temporary one and deletes it.
+
+To measure a `std/` that no release ships yet, such as this checkout's `VirtualTasks`, build its
+standard-library store with the same `blood` and name it in `BLOOD_STD_STORE`:
+
+```sh
+mkdir /tmp/std-store && blood build --std-store /tmp/std-store
+BLOOD_STD_STORE=/tmp/std-store blood-dev bench-scheduler-eval -- --only w3,w4,w5,w8
+```
 
 A binary is reused only when nothing that shaped it changed: its sources, the compiler (for
 Blood, the executable's SHA-256 and the standard-library store beside it), the flags, and the
@@ -94,18 +101,20 @@ languages.
 50 ms late because every thread is running a hog reports 50 ms of lag and then catches up, so a
 scheduler cannot hide starvation by never starting the probe.
 
-`w5` reports `TIMEOUT` when the watchdog fires. Under `PoolTasks` with `W` equal to
-`Tasks.width()` that is the expected result today: slot 0 belongs to the calling thread, which
-is parked as the supervisor, so `W` shards and a client never all start. The program prints how
-many requests were served and exits with status 3. The runner prints a note under any row that
-ties up more threads than it has, from the row's shape alone: it never skips or special-cases a
-variant.
+`w5` reports `TIMEOUT` when the watchdog fires. The program prints how many requests were served
+and exits with status 3. With the calling thread parked as the supervisor, `W` shards and the
+client need `W + 2` threads at once if every blocked task keeps its thread. The runner prints a
+note under any row that ties up more threads than it has, from the row's shape alone: it never
+skips or special-cases a variant. `blood-virtual` parks a blocked task's stack and frees its
+carrier, so it needs no extra threads. With the `std` of the commit that added `blood-virtual`,
+`blood-pool` also finished `w5 W=8 T=8` in 13 of 13 runs on an Apple Silicon Mac.
 
 ### What a task is in each program
 
 | Variant | `w1`, `w2`, `w8` | `w3` to `w7` | Width |
 |---|---|---|---|
 | `blood-pool` | `scope` + `fork` + `Task.join` on `PoolTasks` | the same; `std.sync.Channel`, `Mutex`, `WaitFlag`, `std.sys.Clock.sleep` | `BLOOD_THREADS` (at most 64) |
+| `blood-virtual` | the same code on `VirtualTasks`: one small stack per fork, switched over carrier threads (`w8` only) | the same code; a blocked task parks its stack and frees its carrier | `BLOOD_THREADS` carriers (at most 64) |
 | `go` | goroutine + `sync.WaitGroup` | goroutines, buffered `chan`, `sync.Mutex`, `time.Sleep` | `GOMAXPROCS` |
 | `rust-rayon` | `scope.spawn` (`w1`), `rayon::join` (`w2`) | | `num_threads` |
 | `rust-tokio` | `tokio::spawn` (`w8`) | tasks, `tokio::sync::mpsc`, `tokio::sync::Mutex`, `tokio::time::sleep`, `spawn_blocking` | `worker_threads` (`unrestricted` on `w3`: `spawn_blocking` pool) |
@@ -113,8 +122,9 @@ variant.
 | `c` | a work-stealing pool: per-worker deques behind spinlocks, helping join | one pthread per task, a mutex and condvar channel, `pthread_mutex_t` | pool threads; none in `w3` to `w7` |
 
 `rust-std` runs in `w3` to `w7`, where an OS thread per task is the point; it replaces Rayon and
-Tokio everywhere when they cannot be built. A row wider than 64 threads reports `blood-pool` as
-`UNSUPPORTED`.
+Tokio everywhere when they cannot be built. `blood-virtual` skips `w1` and `w2`, which measure
+compute scaling: `VirtualTasks` never moves a started task to another carrier and leaves compute
+to `PoolTasks`. A row wider than 64 threads reports both Blood variants as `UNSUPPORTED`.
 
 ## CPU budgets
 
@@ -132,10 +142,9 @@ budget = min(tasks that can run at once, usable CPUs)             unrestricted
 
 `--list` prints it for every variant. Blood is compared only with rivals on the same budget:
 
-- On an 18-CPU host, `w7 N=8` gives `blood-pool`, Go and Tokio 8 CPUs for 8 hogs and 16 probes,
-  and gives the thread-per-task programs 18. Their probes run on idle CPUs, which says nothing
-  about preemption, so they are compared with each other, never with
-  the pool. `w7 N=every CPU` closes the gap: the hogs fill every CPU in every program.
+- On an 18-CPU host, `w7 N=8` gives both Blood variants, Go and Tokio 8 CPUs for 8 hogs and 16
+  probes, and gives the thread-per-task programs 18. Their probes run on idle CPUs, which says
+  nothing about preemption, so they are compared with each other, never with Blood. `w7 N=every CPU` closes the gap: the hogs fill every CPU in every program.
 - `w4 pingpong` has two tasks, so every variant's budget is 2 and all are compared.
 
 Budgets are compared, not enforced: macOS has no CPU affinity. On Linux, `blood-dev bench-scheduler-eval --cgroup` gives
@@ -236,8 +245,8 @@ claim of superiority. A row with a wrong digest gets no verdicts.
 - On Linux, `wait4` `ru_maxrss` inherits the runner's peak RSS floor across `posix_spawnp` (kept low via streaming SHA-256); runs at or near that floor record `rss_floored: true` alongside `rss_floor_bytes`.
 - `w6` has no start barrier, because a barrier would deadlock a scheduler that runs tasks to
   completion on fewer threads than tasks. The first tasks begin before the last are forked.
-- On macOS `CLOCK_MONOTONIC` ticks in microseconds, so Blood's and C's timestamps do too; Go and
-  Rust read nanoseconds. It only shows in `w4 pingpong`, where a round trip is a few ticks. The
+- On macOS `CLOCK_MONOTONIC` ticks in microseconds, so C's timestamps do too. Blood
+  (`std.perf.now_ns`), Go and Rust step by 41.67 ns. It only shows in `w4 pingpong`, where a round trip is a few ticks. The
   process CPU clock ticks in microseconds there for every language.
 - The step counts for 50 us and 50 ms in `w7` assume about 3.3 ns per step. `hog_ms` reports
   what each run actually took.
@@ -245,6 +254,54 @@ claim of superiority. A row with a wrong digest gets no verdicts.
   `clock_gettime` itself (`ffi` in `package.blood`).
 - Blood 0.0.11 refuses to link a function that calls itself inside its own `fork` body
   (`unsupported link: bad_callback`), so `w2` forks through a one-line `w2_child`.
+
+## VirtualTasks against Go
+
+These medians come from a shell loop outside the runner, not from `blood-dev bench-scheduler-eval`.
+Each row ran 9 rounds, alternating whether Blood or Go went first, at width 8 (`BLOOD_THREADS=8`,
+`GOMAXPROCS=8`), with `w5` at `W=8`. Blood was the 0.0.30 compiler with the `std` of the commit
+that added this section. Every run's checksum matched Go's.
+
+On an Apple Silicon Mac (macOS, arm64):
+
+| Row | `blood-virtual` | `go` |
+|---|---|---|
+| `w8` fork flood, wall time | 19.8 ms | 30.4 ms |
+| `w4 pingpong` round trip p50 | 167 ns | 250 ns |
+| `w4 pingpong` round trip p99 | 250 ns | 3,834 ns |
+| `w4 mpmc`, wall time | 4.35 ms | 6.72 ms |
+| `w3` mixed blocking, wall time | 9.6 ms | 21.9 ms |
+| `w5` request p99 | 92 us | 154 us |
+| `w5` server, wall time | 44.5 ms | 56.0 ms |
+| `w5` burst busy time | 4.08 ms | 5.27 ms |
+
+On Linux arm64 (Ubuntu 24.04 in Docker Desktop on the same Mac, 15 vCPUs):
+
+| Row | `blood-virtual` | `go` |
+|---|---|---|
+| `w8` fork flood, wall time | 30.1 ms | 35.2 ms |
+| `w4 pingpong` round trip p50 | 167 ns | 291 ns |
+| `w4 pingpong` round trip p99 | 250 ns | 583 ns |
+| `w4 mpmc`, wall time | 5.20 ms | 8.27 ms |
+| `w3` mixed blocking, wall time | 10.0 ms | 36.5 ms |
+| `w5` request p99 | 124 us | 136 us |
+| `w5` server, wall time | 52.6 ms | 58.9 ms |
+| `w5` burst busy time | 6.58 ms | 4.50 ms |
+
+The macOS clock steps by 41.67 ns, so the macOS round-trip times move in steps of about 42 ns.
+
+Blood loses one row, `w5` burst busy time on Linux. Each shard is a started vthread, and a started
+vthread never leaves its home carrier, because the compiler may keep a thread-local address
+across a park. A parked carrier takes 40 to 60 us to wake in that VM. Go runs the woken shard
+goroutine on the client's thread, which is already awake.
+
+The runner now runs `blood-virtual` beside Go, so the command in [Run it](#run-it) takes these
+rows again, with the runner's widths (`w4 pingpong` at `T=4`). On the same Mac at a load average
+of 4, one runner pass agreed on `w3`, `w8`, `w4 mpmc`, `w4 pingpong` p99 and `w5` wall time, and
+tied on `w4 pingpong` p50 (125 ns each). It disagreed on `w5 W=8`: request p99 was 337 us against
+Go's 238 us, and busy throughput was 268 against 311 thousand requests per second. Direct runs of
+the same binaries at that load spread as wide (`blood-virtual` p99 from 89 to 552 us over 7
+runs), so take `w5` latency from a quiet host.
 
 ## Report
 
