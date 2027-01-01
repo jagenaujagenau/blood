@@ -45,8 +45,8 @@ fn serve_one(i: u64) needs { std.sys.Clock } {
 
 | Piece | Where | What it does |
 |---|---|---|
-| vthread record | `std/rt/vthread.blood` | One mmap: header, carrier context, own context, guard page, stack (256 KiB reserved, committed on touch) |
-| Switch | `std/rt/vthread.blood` | libc `makecontext`/`swapcontext`; no compiler change |
+| vthread record | `std/rt/vthread.blood` | One mmap: header, saved registers, start context, guard page, stack (256 KiB reserved, committed on touch) |
+| Switch | `std/rt/vthread.blood` | libc `makecontext` to start, `_setjmp`/`_longjmp` to switch; no compiler change |
 | Carriers | `std/rt/vthread.blood` | `W` OS threads (CPU count, at most 64), each with a run queue, a timer list and an idle futex word |
 | Wait table | `std/rt/vthread.blood` | 1,024 buckets of parked vthreads keyed by futex address, on one page at `ROOT_VT_PAGE` |
 | Park hook | `std.rt.park_u32`, `std.rt.park_u32_timeout` | On a vthread, parks the vthread instead of the OS thread |
@@ -72,24 +72,24 @@ the first vthread is forked, and a `SeqCst` fence plus the waiter count after th
 
 ### Records
 
-A record is one mapping, so a vthread costs one `mmap` and one `mprotect`:
+A record is one mapping, so a new one costs one `mmap` and one `mprotect`:
 
 ```
 0          job words: code, env, live, state, home carrier
            queue link, wait links, wait address, timer deadline and links, pin baselines
            saved task TLS words (the list below)
-1024       carrier ucontext_t   (6 KiB: Linux arm64's is 4,560 bytes)
-7168       vthread ucontext_t
+1024       carrier jmp_buf, vthread jmp_buf (512 bytes each)
+7168       start ucontext_t     (6 KiB: Linux arm64's is 4,560 bytes)
 16384      guard page (16 KiB, PROT_NONE)
-32768      stack, growing down from below the env copy at the end
+32768      stack, growing down from below the env area at the end
 ```
 
 One state word per record, moved only by CAS, says who owns the vthread: `New`, `Runnable`,
 `Running`, `Parked`, `Done`. A waker, a timer and the parker's own re-read all race for a parked
 vthread with a CAS out of `Parked`, so it is queued once.
 
-A record is unmapped when its job completes.
-`shortcut: no record free-list, add one when a fork-heavy benchmark shows mmap in the profile.`
+A carrier keeps up to 64 finished records. A fork placed there reuses one, with no system call
+and warm pages. Past 64, a finished record is unmapped.
 
 ### Rules
 
@@ -123,8 +123,8 @@ A record is unmapped when its job completes.
    once if it changed. A wake issues a `SeqCst` fence and reads the waiter count before it looks
    at a bucket. A spurious return is allowed, as with a futex.
    `wake_one` wakes a parked vthread if there is one, else an OS waiter. `wake_all` wakes both.
-   A timed park also sits on its carrier's timer list, and an idle carrier sleeps until the
-   nearest deadline.
+   A timed park also sits on its carrier's timer list, and an idle carrier spins briefly, then
+   sleeps until the nearest deadline.
    A pinned park blocks every vthread homed on that carrier until it returns. Inside an `@export`
    frame or an arena block, a `recv` deadlocks if the sender is homed on the same carrier.
 6. **Blocking system calls pin the carrier.** File and socket calls keep their carrier, as under
@@ -156,7 +156,7 @@ thread. Nothing in the scope, box or cancel code changes.
 |---|---|
 | Retrofit `PoolTasks` so every job runs on a vthread | The pool's token lending, helping joins and 12k lines of `std/rt/sync.blood` assume a job runs to completion on its thread. A separate layer measures the idea first. If it wins on `bench/scheduler-eval`, it replaces `PoolTasks` and the pool is deleted (one canonical scheduler). |
 | Stackless continuations (`compiler/bir/suspends.blood`, `WAIT_BACKEND_CONT`) | The suspend inference exists; the lowering does not. It is compiler work on every backend and on the BIR VM. Stackful vthreads need none, and can later switch to it where it lands. |
-| A compiler intrinsic for the switch (inline asm, about 5 ns) | `std` must build with the pinned release compiler, so a new intrinsic waits a release. `swapcontext` costs about 450 ns per switch on an M-series Mac, because it saves the signal mask with a system call. An OS thread park and wake costs more. `shortcut: swapcontext switch, replace with an intrinsic once a release carries one.` |
+| A compiler intrinsic for the switch (inline asm, about 5 ns) | `std` must build with the pinned release compiler, so a new intrinsic waits a release. `_setjmp`/`_longjmp` save registers only; `swapcontext` also saved the signal mask, four system calls a switch on macOS. `shortcut: libc setjmp switch, replace with an intrinsic once a release carries one.` |
 | Per-vthread arena | Arena memory exists only inside `provide { std.mem.Arena }` blocks, so pinning there (rule 4) is rare. |
 
 ## Phases

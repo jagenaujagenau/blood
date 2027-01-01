@@ -48,3 +48,25 @@ test "a park with arena memory above the vthread's baseline pins its carrier, an
     assert seen.load(std.sync.Ordering.Acquire) == 31u64
     let _ = std.u64.black_box(job.2)
 }
+
+test "forks that follow finished ones each run over their own captures" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let sum = std.sync.Atomic.new(0u64)
+    let done = std.sync.Atomic.new(0u64)
+    let nap = std.sync.Atomic.new(0u32)
+    let rounds: u64 = vt_width() * 8u64
+    for i in 0..rounds {
+        let job = rt_job_parts_fn(|| -> () {
+            let _ = sum.fetch_add(i + 1u64, std.sync.Ordering.Relaxed)
+            let _ = done.fetch_add(1u64, std.sync.Ordering.Release)
+        })
+        assert vt_fork(0u64, job.0, job.1, job.2)
+        let _ = std.u64.black_box(job.2)
+        for _ in 0..5000u64 {
+            if done.load(std.sync.Ordering.Acquire) > i { break }
+            park_u32_timeout_raw(std.rt.atomic_addr(nap), 0u32, 100_000u64)
+        }
+        assert done.load(std.sync.Ordering.Acquire) == i + 1u64
+    }
+    assert sum.load(std.sync.Ordering.Relaxed) == rounds * (rounds + 1u64) / 2u64
+}
