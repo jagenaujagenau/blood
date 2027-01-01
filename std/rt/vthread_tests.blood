@@ -11,7 +11,7 @@ test "a vthread runs on its own stack, suspends twice and finishes" {
         vt_suspend()
         let _ = hits.fetch_add(100u64, std.sync.Ordering.Relaxed)
     })
-    let rec = vt_new(job.0, job.1, 65536u64)
+    let rec = vt_new(job.0, job.1, job.2, 0u64)
     assert(rec != 0u64)
     assert(!vt_resume(rec))
     assert(hits.load(std.sync.Ordering.Relaxed) == 1u64)
@@ -22,4 +22,29 @@ test "a vthread runs on its own stack, suspends twice and finishes" {
     assert(vt_current() == 0u64)
     let _ = std.u64.black_box(job.2)
     vt_free(rec)
+}
+
+test "a park with arena memory above the vthread's baseline pins its carrier, and one at it does not" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let seen = std.sync.Atomic.new(0u64)
+    let job = rt_job_parts_fn(|| -> () {
+        let wm = rt_state_get(STATE_ARENA_WM)
+        let pinned0 = vt_pinned_parks()
+        rt_state_set(STATE_ARENA_WM, wm + 64u64)
+        let pinned_park = !vt_sleep(1_000_000u64)
+        rt_state_set(STATE_ARENA_WM, wm)
+        let pinned1 = vt_pinned_parks()
+        let free_park = vt_sleep(1_000_000u64)
+        let bits = (if pinned_park { 2u64 } else { 0u64 }) | (if free_park { 4u64 } else { 0u64 })
+            | (if pinned1 > pinned0 { 8u64 } else { 0u64 }) | (if vt_pinned_parks() == pinned1 { 16u64 } else { 0u64 })
+        seen.store(1u64 | bits, std.sync.Ordering.Release)
+    })
+    assert vt_fork(0u64, job.0, job.1, job.2)
+    let nap = std.sync.Atomic.new(0u32)
+    for _ in 0..5000u64 {
+        if seen.load(std.sync.Ordering.Acquire) != 0u64 { break }
+        park_u32_timeout_raw(std.rt.atomic_addr(nap), 0u32, 1_000_000u64)
+    }
+    assert seen.load(std.sync.Ordering.Acquire) == 31u64
+    let _ = std.u64.black_box(job.2)
 }

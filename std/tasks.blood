@@ -2372,7 +2372,7 @@ pub layer std.rt.OffPoolTasks: Tasks {
     fn scope_context(next: Option<CancelToken>) -> CancelToken { std.rt.exchange_scope(next) }
     fn token(frame: ScopeFrame) -> CancelToken { ScopeFrame.token(frame) }
     fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> {
-        det_task_done(scope_task_cancel_key(frame), if std.rt.fibers_active() { det_fork_id(frame, job) } else { blocking_fork_id(frame, job) })
+        det_task_done(scope_task_cancel_key(frame), if std.rt.fibers_active() { det_fork_id(frame, job) } else { blocking_fork_id(frame, job, false) })
     }
     fn join(task_id: u64, cell: TaskCell) {
         if std.rt.fibers_active() { fiber_join(task_id) } else { std.rt.task_native_join(task_id, cell.addr) }
@@ -2383,6 +2383,52 @@ pub layer std.rt.OffPoolTasks: Tasks {
     fn yield_now(frame: ScopeFrame) -> u64 { det_yield(frame) }
     fn width() -> u64 { if std.rt.fibers_active() { 1u64 } else { std.rt.blocking_width() } }
     fn carrier_limit() -> u64 { if std.rt.fibers_active() { std.rt.POOL_SLOTS } else { std.rt.blocking_width() } }
+}
+
+/// Virtual threads: every fork runs on its own small stack (256 KiB reserved, committed on
+/// touch), and a few carrier OS threads switch between them. A task that blocks in a channel,
+/// a `Mutex`, a join or `std.sys.Clock.sleep` parks its own stack and frees its carrier, so
+/// thousands of blocked tasks cost no OS threads. Task code does not change: pick the layer with
+/// `provide { Tasks = std.tasks.VirtualTasks }`. `docs/virtual-threads.md` has the design.
+///
+/// Scope, join, cancel and trap reporting are [[std.rt.OffPoolTasks]]' (a vthread reports on its
+/// scope like a blocking job); only where a fork runs differs ([[std.rt.vt_fork]]).
+///
+/// What it does not do:
+/// - A vthread stays on the carrier it was placed on (round-robin), so CPU-bound vthreads on one
+///   carrier run one after another and are never stolen. Use [[PoolTasks]] for compute.
+/// - A blocking system call (files, sockets, FFI) blocks its carrier and every vthread on it.
+/// - A park inside an `@export` frame the vthread entered, or with live `std.mem.Arena` memory,
+///   pins: it blocks the carrier like a system call.
+/// - `@budget` counters and other per-thread cells belong to the carrier, not the vthread.
+///
+/// `width()` is the carrier count (the CPU count, at most [[std.rt.VT_MAX_CARRIERS]]).
+/// `carrier_limit()` is the same number: carriers are started on first use, never added under
+/// load, never retired, and not charged to the OS-thread budget `PoolTasks` and
+/// `std.rt.OffPoolTasks` share.
+///
+/// A fork that cannot get a vthread runs as an [[std.rt.OffPoolTasks]] fork on an OS thread:
+/// always on Windows and Wasm (no `ucontext` there), and elsewhere when the host refuses the
+/// stack mapping or no carrier thread can start. `width()` and `carrier_limit()` are then
+/// [[std.rt.blocking_width]]. Under the BIR VM's cooperative fibers it runs as
+/// [[Tasks.Deterministic]].
+pub layer std.tasks.VirtualTasks: Tasks {
+    fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }
+    fn scope_exit(frame: ScopeFrame) { if std.rt.fibers_active() { det_scope_exit(frame) } else { blocking_scope_exit(frame) } }
+    fn scope_context(next: Option<CancelToken>) -> CancelToken { std.rt.exchange_scope(next) }
+    fn token(frame: ScopeFrame) -> CancelToken { ScopeFrame.token(frame) }
+    fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> {
+        det_task_done(scope_task_cancel_key(frame), if std.rt.fibers_active() { det_fork_id(frame, job) } else { blocking_fork_id(frame, job, true) })
+    }
+    fn join(task_id: u64, cell: TaskCell) {
+        if std.rt.fibers_active() { fiber_join(task_id) } else { std.rt.task_native_join(task_id, cell.addr) }
+    }
+    fn join_raw(move task: Task<(), NoError>) { if std.rt.fibers_active() { det_join_raw(move task) } else { native_join_raw(move task, .Blocking) } }
+    fn cancel(token: CancelToken) { if std.rt.fibers_active() { det_cancel(token) } else { native_cancel(token) } }
+    fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
+    fn yield_now(frame: ScopeFrame) -> u64 { det_yield(frame) }
+    fn width() -> u64 { if std.rt.fibers_active() { 1u64 } else { std.rt.vt_width() } }
+    fn carrier_limit() -> u64 { if std.rt.fibers_active() { std.rt.POOL_SLOTS } else { std.rt.vt_width() } }
 }
 
 priv fn blocking_pool_page_loaded() -> u64 {
@@ -2425,7 +2471,10 @@ priv fn blocking_admitted_check(admitted: bool) requires admitted {}
 /// the busy workers, so `fork(receiver)` followed by a send never runs the receiver before the send
 /// ([[std.rt.blocking_fork]]). A job whose worker failed to start and that no idle worker can take
 /// comes back unrun (`.SpawnFailed`) and runs on its producer too, never dropped.
-priv fn blocking_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
+///
+/// `virtual` ([[std.tasks.VirtualTasks]]): the job starts as a vthread instead, and takes the
+/// pool path above only when it cannot ([[std.rt.vt_fork]]).
+priv fn blocking_fork_id(frame: ScopeFrame, job: || -> (), virtual: bool) -> u64 {
     let live_addr = cell_addr(frame.live)
     task_box_check((live_addr & std.rt.TASK_ID_SCHED_MASK) == 0u64)
     let task_id = next_native_task_id(std.rt.TASK_ID_SCHED_BLOCKING)
@@ -2449,11 +2498,13 @@ priv fn blocking_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     }
     let cap: u64 = frame.max_concurrency ?? 0u64
     if cap > 0u64 { native_take_slot(frame, cap, .Blocking) } else { let _ = cell_add(frame.live, 1u64, std.sync.Ordering.AcqRel) }
-    let admitted = match std.rt.blocking_fork(live_addr, code, env, pay) {
-        .Ok(_) => true,
-        .Err(.Overloaded) => std.rt.blocking_run_inline(live_addr, code, env, pay),
-        .Err(.SpawnFailed) => std.rt.blocking_run_inline(live_addr, code, env, pay),
-        .Err(_) => false,
+    let admitted = if virtual && std.rt.vt_fork(live_addr, code, env, pay) { true } else {
+        match std.rt.blocking_fork(live_addr, code, env, pay) {
+            .Ok(_) => true,
+            .Err(.Overloaded) => std.rt.blocking_run_inline(live_addr, code, env, pay),
+            .Err(.SpawnFailed) => std.rt.blocking_run_inline(live_addr, code, env, pay),
+            .Err(_) => false,
+        }
     }
     if !admitted {
         std.rt.blocking_done(live_addr)

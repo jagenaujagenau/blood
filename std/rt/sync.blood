@@ -439,6 +439,8 @@ priv const WIN_ERROR_INVALID_HANDLE: u32 = 6
 /// `2` a `std.rt.OffPoolTasks` worker bound to that page ([[blocking_worker_main_on]]).
 priv const POOL_RESCUE_ARG_TAG: u64 = 1
 priv const POOL_BLOCKING_ARG_TAG: u64 = 2
+/// Tag `3` on a carrier address starts a vthread carrier ([[vt_carrier_main]]).
+priv const POOL_VT_ARG_TAG: u64 = 3
 pub const POOL_TIDS_OFF: u64 = 256u64;
 pub const POOL_DEQUES_OFF: u64 = 1024u64;
 /// Inline chunk-0 slot count (and slots per overflow chunk).
@@ -7396,6 +7398,7 @@ pub fn pool_thread_entry(arg: u64) -> u64 {
         let tag: u64 = arg & 3;
         if tag == POOL_RESCUE_ARG_TAG { return pool_rescue_main(arg - tag) }
         if tag == POOL_BLOCKING_ARG_TAG { return blocking_worker_main_on(arg - tag, true) }
+        if tag == POOL_VT_ARG_TAG { return vt_carrier_main(arg - tag) }
     }
     pool_worker_run(arg, true)
 }

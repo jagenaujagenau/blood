@@ -224,6 +224,10 @@ pub const ROOT_LIBLLVM_STATE_LO: u64 = 236u64;
 /// host, `0` in an embedded `staticlib`/`cdylib` and until init): host allocator tuning leaves
 /// the process's thresholds untouched while `0` (`std/rt/buf.blood`).
 pub const ROOT_PROCESS_OWNED: u64 = 240u64;
+/// The virtual-thread runtime page (carriers and futex wait table, `std/rt/vthread.blood`), mapped
+/// and CAS-published by the first `std.rt.vt_fork`; `0` until then, which is all the futex wake
+/// hooks read in a program that never starts a vthread.
+pub const ROOT_VT_PAGE: u64 = 248u64;
 /// Line 4: `std.hot`'s generational handle table and its `dladdr` probe (`std/hot.blood`). Its
 /// unused high `u32` (`+4`) holds [[ROOT_LINUX_PIDFD_STATE]] so `RtRoot` stays 1024 B.
 pub const ROOT_HOT_TBL_STATE: u64 = 256u64;
@@ -384,7 +388,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
 /// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
 /// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
-/// Reserved slots in the 512-byte `RtTls` (words 31..57; words 58..63 are free):
+/// Reserved slots in the 512-byte `RtTls` (words 31..58; words 59..63 are free):
 /// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
 /// - word 32 (`256u64`): [[TLS_DET_SCHED]]
 /// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE`
@@ -404,6 +408,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// - word 47 (`376`): [[TLS_HOT_TID]]
 /// - words 48..57 (`384..456`): `std.hot` 4-slot per-thread handle decode cache
 ///   (`TLS_HOT_CACHE_BASE`, `TLS_HOT_CACHE_KEY`, `TLS_HOT_CACHE_RAW0..PLAIN3`)
+/// - word 58 (`464`): `TLS_VT_CUR` (`std/rt/vthread.blood`)
 pub const TLS_LOCKDEP: u64 = 240u64;
 /// Address of this thread's [[DetTlsSlot]] while it runs as a deterministic worker (word 32,
 /// `std/rt/det/runtime.blood`), else `0`. Read it through [[det_sched_slot]].

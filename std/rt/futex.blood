@@ -480,5 +480,6 @@ pub fn park_u32_timeout_raw(addr: u64, expected: u32, timeout_ns: u64) {
 @inline
 @overflow(trap)
 pub fn park_u32_timeout(addr: u64, expected: u32, timeout_ns: u64, min_last_now: u64 = 0u64) {
+    if timeout_ns != 0u64 && vt_park(addr, expected, timeout_ns) { return () }
     park_u32_timeout_since(addr, expected, timeout_ns, min_last_now)
 }

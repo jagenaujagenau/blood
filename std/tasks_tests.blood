@@ -4143,7 +4143,7 @@ priv layer WrapOffPoolTasks: Tasks {
             std.rt.task_tls_write(std.rt.TLS_PENDING_BOX, 0u64)
             std.rt.task_tls_write(std.rt.TLS_PENDING_DROP, 0u64)
         }
-        let id = if std.rt.fibers_active() { det_fork_id(frame, job) } else { blocking_fork_id(frame, job) }
+        let id = if std.rt.fibers_active() { det_fork_id(frame, job) } else { blocking_fork_id(frame, job, false) }
         if pb != 0u64 || pd != 0u64 {
             std.rt.task_tls_write(std.rt.TLS_PENDING_BOX, pb)
             std.rt.task_tls_write(std.rt.TLS_PENDING_DROP, pd)
