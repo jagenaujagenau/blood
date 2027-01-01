@@ -172,8 +172,12 @@ pub const ROOT_PERF_SELF_FDS: u64 = 64u64;
 /// High 32 bits of the lazily allocated `ProfRetain` counter block pointer (`u32`, high half of
 /// [[ROOT_PERF_SELF_FDS]], written once before `PROF_CTL_RETAIN` is set in [[ROOT_PROF_CTL]]).
 pub const ROOT_PROF_RETAIN_HI: u64 = 68u64;
-/// Page-guarded heap latch (`u32`; high `u32` at `+4` is unused).
+/// Page-guarded heap latch (`u32`; its high `u32` at `+4` holds [[ROOT_VT_EARLY_PARKS]]).
 pub const ROOT_GUARD_STATE: u64 = 72u64;
+/// OS threads inside a futex wait they entered while [[ROOT_VT_PAGE]] was still `0` (`u32`,
+/// `SeqCst`): the page's per-address counts missed them, so no OS wake is skipped while this is
+/// nonzero (`vt_os_park_enter` in `std/rt/vthread.blood`).
+pub const ROOT_VT_EARLY_PARKS: u64 = 76u64;
 pub const ROOT_GUARD_BASE: u64 = 80u64;
 pub const ROOT_GUARD_PAGES: u64 = 88u64;
 pub const ROOT_GUARD_META: u64 = 96u64;

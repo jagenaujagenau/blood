@@ -90,6 +90,8 @@ priv const VT_DONE: u64 = 4u64;
 /// - `VTG_HOOK`: code address of [[vt_hook_run]], written before the page is published.
 /// - `VTG_CARRIER0`: [[VT_MAX_CARRIERS]] carriers of `VT_CARRIER_BYTES`.
 /// - `VTG_BUCKET0`: [[VT_BUCKETS]] wait-table buckets of `VT_BUCKET_BYTES`.
+/// - `VTG_OSW0`: [[VT_BUCKETS]] `u32` counts of OS threads in a futex wait on an address hashing
+///   there ([[vt_os_park_enter]]), apart from the bucket locks so a wake reads an idle line.
 priv const VT_PAGE_BYTES: u64 = 65536u64;
 priv const VTG_WAITERS: u64 = 0u64;
 priv const VTG_NEXT: u64 = 128u64;
@@ -98,6 +100,7 @@ priv const VTG_PINNED: u64 = 144u64;
 priv const VTG_HOOK: u64 = 152u64;
 priv const VTG_CARRIER0: u64 = 256u64;
 priv const VTG_BUCKET0: u64 = 16384u64;
+priv const VTG_OSW0: u64 = 49152u64;
 pub const VT_MAX_CARRIERS: u64 = 64u64;
 priv const VT_BUCKETS: u64 = 1024u64;
 
@@ -396,10 +399,41 @@ pub fn vt_pinned_parks() -> u64 {
 /// Whether vthread `rec` is parked in the wait table now.
 pub fn vt_is_parked(rec: u64) -> bool { std.rt.atomic_load_at<u64>(rec + VT_STATE, std.sync.Ordering.SeqCst) == VT_PARKED }
 
+/// The wait-table slot of futex address `addr`.
+@inline
+@overflow(wrap)
+priv fn vt_slot(addr: u64) -> u64 { ((addr >> 2u64) * 0x9E37_79B9_7F4A_7C15u64) >> 54u64 }
+
 @inline
 @overflow(wrap)
 priv fn vt_bucket(g: u64, addr: u64) -> u64 {
-    g + VTG_BUCKET0 + ((((addr >> 2u64) * 0x9E37_79B9_7F4A_7C15u64) >> 54u64) * VT_BUCKET_BYTES)
+    g + VTG_BUCKET0 + vt_slot(addr) * VT_BUCKET_BYTES
+}
+
+/// Counts the calling OS thread as a futex waiter on `addr` and returns the count word for
+/// [[vt_os_park_leave]] (`0`: none, where vthreads cannot run). Every OS futex wait sits between
+/// the two calls, so [[vt_wake]] can skip the OS wake for an address nobody waits on.
+///
+/// The count is per wait-table slot, because some thread (the main thread in a scope join) is
+/// parked for a whole run. Before the page exists the wait counts on [[ROOT_VT_EARLY_PARKS]]
+/// instead, which blocks every skip: a thread that parked uncounted would be stranded by one.
+/// Order (the waiter half of [[vt_wake]]'s): count (`SeqCst`), then re-read the word (`SeqCst`),
+/// then wait. Two addresses in one slot cost only a wake nobody needed.
+@inline
+@overflow(wrap)
+pub fn vt_os_park_enter(addr: u64) -> u64 {
+    if std.os.target() is .Windows | .Wasm { return 0u64 }
+    let g: u64 = vt_page_loaded();
+    let w: u64 = if g == 0u64 { root_at(ROOT_VT_EARLY_PARKS) } else { g + VTG_OSW0 + vt_slot(addr) * 4u64 };
+    let _ = std.rt.atomic_fetch_add_at<u32>(w, 1u32, std.sync.Ordering.SeqCst);
+    w
+}
+
+/// Ends the wait [[vt_os_park_enter]] counted on `w`, however it returned.
+@inline
+@overflow(wrap)
+pub fn vt_os_park_leave(w: u64) {
+    if w != 0u64 { let _ = std.rt.atomic_fetch_sub_at<u32>(w, 1u32, std.sync.Ordering.SeqCst) }
 }
 
 /// Links `rec` at the tail of bucket `b` (bucket lock held).
@@ -695,16 +729,24 @@ priv fn vt_park_on(rec: u64, addr: u64, expected: u32, timeout_ns: u64) -> bool 
 }
 
 /// The vthread side of `std.rt.wake_one_u32` and `std.rt.wake_all_u32`: makes one (`all`: every)
-/// vthread parked on `addr` runnable; whether it woke any. One load when no vthread ever ran.
-/// Otherwise a `SeqCst` fence, then the waiter count, before any lock (the other half of
-/// [[vt_park_on]]'s order).
+/// vthread parked on `addr` runnable. Whether the caller must still issue the OS wake: always
+/// when no vthread ever ran (one load decides), never when `wake_one` woke a vthread, and
+/// otherwise only when an OS thread may be waiting on `addr` ([[vt_os_park_enter]]), which saves
+/// a system call per wake that has nobody to reach.
+///
+/// One `SeqCst` fence after the caller's store to `*addr`, then the counts, before any lock (the
+/// other half of [[vt_park_on]]'s order and of [[vt_os_park_enter]]'s). A waiter this reads as
+/// absent counted itself after the fence, so its own re-read of the word sees the store.
 @inline
 pub fn vt_wake(addr: u64, all: bool) -> bool {
     let g: u64 = vt_page_loaded();
-    if g == 0u64 { return false }
+    if g == 0u64 { return true }
     std.sync.fence(std.sync.Ordering.SeqCst);
-    if std.rt.atomic_load_at<u64>(g + VTG_WAITERS, std.sync.Ordering.SeqCst) == 0u64 { return false }
-    vt_call(VT_REQ_WAKE, addr, if all { 1u32 } else { 0u32 }, 0u64)
+    let woke: bool = std.rt.atomic_load_at<u64>(g + VTG_WAITERS, std.sync.Ordering.SeqCst) != 0u64
+        && vt_call(VT_REQ_WAKE, addr, if all { 1u32 } else { 0u32 }, 0u64);
+    if woke && !all { return false }
+    std.rt.atomic_load_at<u32>(g + VTG_OSW0 + vt_slot(addr) * 4u64, std.sync.Ordering.SeqCst) != 0u32
+        || std.rt.atomic_load_at<u32>(root_at(ROOT_VT_EARLY_PARKS), std.sync.Ordering.SeqCst) != 0u32
 }
 
 /// [[vt_wake]] once waiters exist. A waiter is claimed by CAS out of [[VT_PARKED]]; one a timer

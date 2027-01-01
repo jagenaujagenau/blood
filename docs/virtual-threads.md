@@ -50,7 +50,7 @@ fn serve_one(i: u64) needs { std.sys.Clock } {
 | Carriers | `std/rt/vthread.blood` | `W` OS threads (CPU count, at most 64), each with a run queue, a timer list and an idle futex word |
 | Wait table | `std/rt/vthread.blood` | 1,024 buckets of parked vthreads keyed by futex address, on one page at `ROOT_VT_PAGE` |
 | Park hook | `std.rt.park_u32`, `std.rt.park_u32_timeout` | On a vthread, parks the vthread instead of the OS thread |
-| Wake hook | `std.rt.wake_one_u32`, `std.rt.wake_all_u32` | Wakes parked vthreads on that address, then OS waiters |
+| Wake hook | `std.rt.wake_one_u32`, `std.rt.wake_all_u32` | Wakes parked vthreads on that address, then OS waiters when any are counted there |
 | Sleep hook | `std.sys.Clock.sleep` | On a vthread, a timed park |
 | Layer | `std.tasks.VirtualTasks` in `std/tasks.blood` | `OffPoolTasks`' scope, box, join and cancel machinery, with `std.rt.vt_fork` in place of `std.rt.blocking_fork` |
 
@@ -68,7 +68,7 @@ forks a vthread does not link the runtime. A direct call failed all three (measu
 `shortcut: requests ride enter_blocking, give them their own RT_PROCESS_BOUNDARIES entry once a release carries one.`
 
 Outside a vthread the park hook costs one thread-local load. The wake hook costs one load until
-the first vthread is forked, and a `SeqCst` fence plus the waiter count after that.
+the first vthread is forked, and a `SeqCst` fence plus the waiter counts after that.
 
 ### Records
 
@@ -124,6 +124,8 @@ and warm pages. Past 64, a finished record is unmapped.
    once if it changed. A wake issues a `SeqCst` fence and reads the waiter count before it looks
    at a bucket. A spurious return is allowed, as with a futex.
    `wake_one` wakes a parked vthread if there is one, else an OS waiter. `wake_all` wakes both.
+   Every OS futex wait first counts itself on its wait-table slot, so a wake that finds no OS
+   waiter there makes no system call.
    A timed park also sits on its carrier's timer list, and an idle carrier spins briefly, then
    sleeps until the nearest deadline.
    A pinned park blocks every vthread homed on that carrier until it returns. Inside an `@export`
