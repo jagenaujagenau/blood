@@ -1,7 +1,8 @@
 /// Virtual threads: tasks on small mmap'd stacks that a few carrier OS threads switch between.
 ///
-/// A vthread record is one mmap'd block: its job words, the carrier's saved context, its own
-/// saved context, then its stack above a guard page. Switches use libc `swapcontext`. A finished
+/// A vthread record is one mmap'd block: its job words, the carrier's and its own saved
+/// registers, its start context, then its stack above a guard page. libc `makecontext` starts a
+/// vthread and `_setjmp`/`_longjmp` switch it after that ([[vt_switch_out]]). A finished
 /// record waits on its carrier for the next fork placed there ([[vt_recycle]]). The
 /// process-wide page ([[ROOT_VT_PAGE]]) holds the carriers and the futex wait table that
 /// `std.rt.park_u32`, `std.rt.wake_one_u32` and `std.rt.wake_all_u32` consult. The rules are in
@@ -38,6 +39,7 @@ priv const VT_REQ_SLEEP: u64 = 3u64;
 /// - `VT_SAVED`: [[VT_SAVED_WORDS]] task words, the carrier's while the vthread runs and the
 ///   vthread's while it does not ([[vt_tls_exchange]]).
 /// - `VT_ENV_CAP`: bytes kept above the stack for env copies, fixed when the record is mapped.
+/// - `VT_STARTED`: `0` until the first [[vt_resume]] enters the start context.
 priv const VT_CODE: u64 = 0u64;
 priv const VT_ENV: u64 = 8u64;
 priv const VT_LIVE: u64 = 16u64;
@@ -57,8 +59,13 @@ priv const VT_SLEEP: u64 = 120u64;
 priv const VT_SAVED: u64 = 128u64;
 priv const VT_SAVED_WORDS: u64 = 12u64;
 priv const VT_ENV_CAP: u64 = 224u64;
-/// Saved contexts. 6 KiB each covers the largest `ucontext_t` (4,560 bytes on Linux arm64).
-priv const VT_CARRIER_CTX: u64 = 1024u64;
+priv const VT_STARTED: u64 = 232u64;
+/// Saved registers, the carrier's while the vthread runs and the vthread's while it does not.
+/// 512 bytes each covers the largest `jmp_buf` (312 bytes on Linux arm64).
+priv const VT_CARRIER_JB: u64 = 1024u64;
+priv const VT_SELF_JB: u64 = 1536u64;
+/// The context `makecontext` builds to start the vthread. 6 KiB covers the largest `ucontext_t`
+/// (4,560 bytes on Linux arm64).
 priv const VT_SELF_CTX: u64 = 7168u64;
 /// Guard page, then the stack, start here.
 priv const VT_HEADER_BYTES: u64 = 16384u64;
@@ -130,7 +137,16 @@ priv const B_TAIL: u64 = 24u64;
 priv shareable extern service VtCtxSys {
     fn get(ucp: u64) -> i32 = "getcontext";
     fn make(ucp: u64, func: u64, argc: i32) = "makecontext";
-    fn swap(from: u64, to: u64) -> i32 = "swapcontext";
+    fn set(ucp: u64) -> i32 = "setcontext";
+}
+
+/// The switch. `swapcontext` saves and restores the signal mask with system calls on every
+/// switch; these save registers only. A vthread stays on one carrier thread and neither side
+/// changes its signal mask, so there is nothing else to carry over.
+@target(os: "linux", os: "macos")
+priv shareable extern service VtJmpSys {
+    fn save(buf: u64) -> i32 = "_setjmp";
+    fn jump(buf: u64, value: i32) = "_longjmp";
 }
 
 @target(os: "linux", os: "macos")
@@ -228,7 +244,15 @@ pub fn vt_resume(rec: u64) -> bool {
     let prev = rt_load_u64(tls, TLS_VT_CUR)
     rt_store_u64(tls, TLS_VT_CUR, rec)
     vt_tls_exchange(rec)
-    let _ = provide { VtCtxSys } { VtCtxSys.swap(rec + VT_CARRIER_CTX, rec + VT_SELF_CTX) }
+    let started: bool = rt_load_u64(rec, VT_STARTED) != 0u64;
+    rt_store_u64(rec, VT_STARTED, 1u64)
+    if provide { VtJmpSys } { VtJmpSys.save(rec + VT_CARRIER_JB) } == 0i32 {
+        if started {
+            provide { VtJmpSys } { VtJmpSys.jump(rec + VT_SELF_JB, 1i32) }
+        } else {
+            let _ = provide { VtCtxSys } { VtCtxSys.set(rec + VT_SELF_CTX) }
+        }
+    }
     vt_tls_exchange(rec)
     rt_store_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR, prev)
     std.rt.atomic_load_at<u64>(rec + VT_STATE, std.sync.Ordering.SeqCst) == VT_DONE
@@ -238,7 +262,15 @@ pub fn vt_resume(rec: u64) -> bool {
 pub fn vt_suspend() {
     let rec = vt_current()
     if rec == 0u64 { return }
-    let _ = provide { VtCtxSys } { VtCtxSys.swap(rec + VT_SELF_CTX, rec + VT_CARRIER_CTX) }
+    vt_switch_out(rec)
+}
+
+/// Saves running vthread `rec`'s registers and jumps to its carrier, inside [[vt_resume]];
+/// returns when a later [[vt_resume]] jumps back.
+priv fn vt_switch_out(rec: u64) {
+    if provide { VtJmpSys } { VtJmpSys.save(rec + VT_SELF_JB) } == 0i32 {
+        provide { VtJmpSys } { VtJmpSys.jump(rec + VT_CARRIER_JB, 1i32) }
+    }
 }
 
 /// The record of the vthread running on this thread, else `0`.
@@ -269,7 +301,7 @@ priv fn vt_recycle(c: u64, rec: u64) {
 }
 
 /// Takes the record carrier `c` finished last, if its env room holds `env_bytes`; else `0`. Its
-/// stack is mapped and warm, and its context is already parked at the top of [[vt_entry]]'s loop.
+/// stack is mapped and warm, and its saved registers already wait in [[vt_entry]]'s loop.
 @overflow(wrap)
 priv fn vt_reuse(c: u64, env_bytes: u64) -> u64 {
     pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
@@ -642,7 +674,7 @@ priv fn vt_park_on(rec: u64, addr: u64, expected: u32, timeout_ns: u64) -> bool 
     } else if timeout_ns != 0u64 {
         vt_timer_arm(c, rec, add_sat_u64(std.rt.monotonic_ns(), timeout_ns))
     }
-    let _ = provide { VtCtxSys } { VtCtxSys.swap(rec + VT_SELF_CTX, rec + VT_CARRIER_CTX) };
+    vt_switch_out(rec);
     if rt_load_u64(rec, VT_DEADLINE) != 0u64 { vt_timer_unlink(c, rec) }
     true
 }
