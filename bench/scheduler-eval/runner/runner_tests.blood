@@ -210,3 +210,23 @@ test "shlex_split preserves multibyte UTF-8 and parse_opts keeps --blood-wrap-ar
         assert parsed.blood_wrap_args == ["/w", "--tag=1", "", "LABEL=café"]
     }
 }
+
+test "blood-virtual runs w3 to w8 beside blood-pool and is judged like it" {
+    let rows = build_matrix(8, true)
+    let w5_full: Option<Row> = .None
+    for r in rows {
+        let has = r.variants.contains(V_VIRTUAL)
+        assert has == (r.workload != "w1" && r.workload != "w2")
+        if has { assert cpu_budget(V_VIRTUAL, r, 8) == cpu_budget(V_POOL, r, 8) }
+        if r.workload == "w5" && r.arg == "8" { w5_full = .Some(row_clone(r)) }
+    }
+    let row = w5_full ?? Row { workload: "", label: "", threads: 0, arg: "", variants: [], live: 0, tied: 0 }
+    assert build_command("/b", V_VIRTUAL, row) == ["/b/se-blood", "w5", "virtual", "8", "8"]
+    let ok = "RESULT workload=w5 runtime=virtual threads=8 width=8 shards=8 status=OK served=2560 elapsed_ns=5000000 cpu_ns=5000000 busy_ns=4000000 p50_ns=10000 p99_ns=20000 checksum=3997575159752648406\n"
+    assert judge_run(row, V_VIRTUAL, mk_raw(0, false, 6_000_000, ok), 10.0, []).status == "OK"
+    assert judge_run(row, V_POOL, mk_raw(0, false, 6_000_000, ok), 10.0, []).status == "INVALID"
+    let narrow = "RESULT workload=w5 runtime=virtual threads=8 width=4 shards=8 status=OK served=2560 elapsed_ns=5000000 cpu_ns=5000000 busy_ns=4000000 p50_ns=10000 p99_ns=20000 checksum=3997575159752648406\n"
+    assert judge_run(row, V_VIRTUAL, mk_raw(0, false, 6_000_000, narrow), 10.0, []).status == "INVALID"
+    assert judge_run(row, V_VIRTUAL, mk_raw(3, false, 2_100_000_000, "RESULT workload=w5 runtime=virtual threads=8 width=8 shards=8 status=TIMEOUT served=0 elapsed_ns=2000000000 checksum=0\n"), 10.0, []).status == "TIMEOUT"
+    assert judge_run(row, V_VIRTUAL, mk_raw(3, false, 2_100_000_000, "RESULT workload=w5 runtime=virtual threads=8 width=4 shards=8 status=TIMEOUT served=0 elapsed_ns=2000000000 checksum=0\n"), 10.0, []).status == "INVALID"
+}
