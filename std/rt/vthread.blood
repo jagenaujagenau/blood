@@ -1,0 +1,94 @@
+/// Virtual threads: tasks on small mmap'd stacks that a carrier OS thread switches between.
+///
+/// A vthread record is one mmap'd block: its job words, the carrier's saved context, its own
+/// saved context, then its stack above a guard page. Switches use libc `swapcontext`.
+namespace std.rt;
+
+/// Word 58 of [[RtTls]]: the record of the vthread running on this carrier, else `0`.
+pub const TLS_VT_CUR: u64 = 464u64;
+
+priv const VT_CODE: u64 = 0u64;
+priv const VT_ENV: u64 = 8u64;
+priv const VT_DONE: u64 = 16u64;
+priv const VT_BYTES_OFF: u64 = 24u64;
+/// Saved contexts. 6 KiB each covers the largest `ucontext_t` (4,560 bytes on Linux arm64).
+priv const VT_CARRIER_CTX: u64 = 1024u64;
+priv const VT_SELF_CTX: u64 = 7168u64;
+/// Guard page, then the stack, start here.
+priv const VT_HEADER_BYTES: u64 = 16384u64;
+priv const VT_GUARD_BYTES: u64 = 16384u64;
+
+@target(os: "linux", os: "macos")
+priv shareable extern service VtCtxSys {
+    fn get(ucp: u64) -> i32 = "getcontext";
+    fn make(ucp: u64, func: u64, argc: i32) = "makecontext";
+    fn swap(from: u64, to: u64) -> i32 = "swapcontext";
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service VtEntrySys {
+    @c_symbol("blood_rt_vt_entry") fn entry() -> std.ffi.CFn<u64>;
+}
+
+/// `uc_stack.ss_sp`, `ss_size` and `uc_link` offsets in a `ucontext_t`.
+priv fn vt_uc_offsets() -> (u64, u64, u64) {
+    if std.os.linux() { (16u64, 32u64, 8u64) } else { (8u64, 16u64, 32u64) }
+}
+
+/// A vthread record that will run `code(env)` on a `stack_bytes` stack, or `0` when the host
+/// refuses the mapping.
+pub fn vt_new(code: u64, env: u64, stack_bytes: u64) -> u64 {
+    if std.os.target() is .Windows | .Wasm { return 0u64 }
+    let bytes = VT_HEADER_BYTES + VT_GUARD_BYTES + stack_bytes
+    let rec: u64 = provide { RtSys } { RtSys.mmap(0u64, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64) }
+    if rec == std.u64.MAX { return 0u64 }
+    let _ = provide { RtSys } { RtSys.mprotect(rec + VT_HEADER_BYTES, VT_GUARD_BYTES, 0) }
+    rt_store_u64(rec, VT_CODE, code)
+    rt_store_u64(rec, VT_ENV, env)
+    rt_store_u64(rec, VT_BYTES_OFF, bytes)
+    let ctx = rec + VT_SELF_CTX
+    let _ = provide { VtCtxSys } { VtCtxSys.get(ctx) }
+    let (sp_off, size_off, link_off) = vt_uc_offsets()
+    rt_store_u64(ctx, sp_off, rec + VT_HEADER_BYTES + VT_GUARD_BYTES)
+    rt_store_u64(ctx, size_off, stack_bytes)
+    rt_store_u64(ctx, link_off, 0u64)
+    if false { let _ = vt_entry(); () }
+    let entry = std.ffi.CFn.raw(provide { VtEntrySys } { VtEntrySys.entry() })
+    provide { VtCtxSys } { VtCtxSys.make(ctx, entry, 0i32) }
+    rec
+}
+
+/// Runs vthread `rec` on this thread until it parks or finishes; `true` once it has finished.
+pub fn vt_resume(rec: u64) -> bool {
+    let tls: u64 = rt_tls_addr<RtTls>()
+    let prev = rt_load_u64(tls, TLS_VT_CUR)
+    rt_store_u64(tls, TLS_VT_CUR, rec)
+    let _ = provide { VtCtxSys } { VtCtxSys.swap(rec + VT_CARRIER_CTX, rec + VT_SELF_CTX) }
+    rt_store_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR, prev)
+    rt_load_u64(rec, VT_DONE) != 0u64
+}
+
+/// Switches from the running vthread back to its carrier; returns when the carrier resumes it.
+pub fn vt_suspend() {
+    let rec = vt_current()
+    if rec == 0u64 { return }
+    let _ = provide { VtCtxSys } { VtCtxSys.swap(rec + VT_SELF_CTX, rec + VT_CARRIER_CTX) }
+}
+
+/// The record of the vthread running on this thread, else `0`.
+pub fn vt_current() -> u64 { rt_load_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR) }
+
+/// Unmaps a finished vthread's record and stack.
+pub fn vt_free(rec: u64) {
+    if rec == 0u64 { return }
+    let _ = provide { RtSys } { RtSys.munmap(rec, rt_load_u64(rec, VT_BYTES_OFF)) }
+}
+
+@c_fn("blood_rt_vt_entry")
+pub fn vt_entry() -> u64 {
+    let rec = vt_current()
+    provide { JobSys } { JobSys.run(rt_load_u64(rec, VT_CODE), rt_load_u64(rec, VT_ENV)) }
+    rt_store_u64(rec, VT_DONE, 1u64)
+    vt_suspend()
+    0u64
+}
