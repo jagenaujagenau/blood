@@ -44,6 +44,7 @@ priv const VT_REQ_SLEEP: u64 = 3u64;
 ///   vthread that handed it the thread ([[vt_switch_to]]).
 /// - `VT_CSAVED`: the carrier's task words while it runs this vthread or one that got the thread
 ///   from it by handoff ([[vt_run]]).
+/// - `VT_SW`: the process's switch routine ([[vt_switch_code]]), `0` for `_setjmp`/`_longjmp`.
 priv const VT_CODE: u64 = 0u64;
 priv const VT_ENV: u64 = 8u64;
 priv const VT_LIVE: u64 = 16u64;
@@ -66,6 +67,7 @@ priv const VT_ENV_CAP: u64 = 240u64;
 priv const VT_STARTED: u64 = 248u64;
 priv const VT_CJB: u64 = 256u64;
 priv const VT_CSAVED: u64 = 264u64;
+priv const VT_SW: u64 = 376u64;
 /// Saved registers, the carrier's while the vthread runs and the vthread's while it does not.
 /// 512 bytes each covers the largest `jmp_buf` (312 bytes on Linux arm64).
 priv const VT_CARRIER_JB: u64 = 1024u64;
@@ -99,6 +101,7 @@ priv const VT_DONE: u64 = 4u64;
 /// - `VTG_HOOK`: code address of [[vt_hook_run]], written before the page is published.
 /// - `VTG_SPIN`: carriers looking for work before they sleep. `VTG_PARKED`: carriers asleep or
 ///   about to be. `VTG_UP`: carriers started. All `SeqCst` ([[vt_wake_thief]]).
+/// - `VTG_SWITCH`: the mapped switch routine, written before the page is published ([[vt_switch_code]]).
 /// - `VTG_WATCH`: carriers in the timed nap before their sleep ([[vt_idle]]), which look again
 ///   within [[VT_LONE_NS]] unwoken (`SeqCst`). On its own line, which only a carrier that naps
 ///   writes: a forking thread reads it on every push ([[vt_push_new]]).
@@ -116,6 +119,7 @@ priv const VTG_HOOK: u64 = 152u64;
 priv const VTG_SPIN: u64 = 160u64;
 priv const VTG_PARKED: u64 = 168u64;
 priv const VTG_UP: u64 = 176u64;
+priv const VTG_SWITCH: u64 = 184u64;
 priv const VTG_WATCH: u64 = 192u64;
 priv const VTG_CARRIER0: u64 = 256u64;
 priv const VTG_BUCKET0: u64 = 16640u64;
@@ -224,6 +228,58 @@ priv shareable extern service VtEntrySys {
     @c_symbol("blood_rt_vt_entry") fn entry() -> std.ffi.CFn<u64>;
 }
 
+/// The switch where `_longjmp` is slow: the routine [[vt_switch_code]] maps, called by address.
+@target(os: "linux", os: "macos")
+priv shareable extern service VtSwitchCall { @indirect fn call(code: u64, save: u64, load: u64) -> u64; }
+
+/// `PROT_EXEC`, for the one page of [[vt_switch_code]].
+priv const VT_PROT_EXEC: i32 = 4i32;
+/// Where the switch routine keeps `x29`, `x30` and `sp` in a register block.
+priv const VT_SW_FP: u64 = 80u64;
+priv const VT_SW_LR: u64 = 88u64;
+priv const VT_SW_SP: u64 = 96u64;
+
+/// Maps the switch routine for Linux arm64 and returns its address; `0` elsewhere, or when the
+/// host refuses an executable page (then the switch is `_setjmp`/`_longjmp`). The routine takes
+/// two register blocks: it stores `x19`..`x30`, `sp` and `d8`..`d15` in the first, loads them from
+/// the second and returns, so to its caller it is a call that comes back when some vthread
+/// switches to the first block. A block for a vthread that never ran holds its entry address as
+/// `x30` and its stack top ([[vt_new]]).
+///
+/// glibc's `longjmp` reaches its register restore through two calls and leaves it by `br x30`,
+/// so every switch leaves two return addresses on the CPU's return stack that no return takes,
+/// and each return above the switch is then mispredicted: 5.1 ns a frame on an Apple M core
+/// (a C probe 13 frames deep: 83 ns a switch, 22 ns with this routine; macOS `_longjmp` leaves
+/// by `ret` and costs 18 ns there). The words are written before the page turns executable,
+/// which is when Linux brings the instruction cache in step.
+/// shortcut: machine code in a mapped page, replace with a switch intrinsic once a release
+/// carries one; x86-64 Linux keeps `_longjmp` until it is measured there.
+@overflow(wrap)
+priv fn vt_switch_code() -> u64 {
+    if !std.os.linux() || host_arch_word() != 2u64 { return 0u64 }
+    let at: u64 = provide { RtSys } { RtSys.mmap(0u64, VT_HEADER_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64) };
+    if at == 0u64 || at == MAP_FAILED { return 0u64 }
+    // stp x19..x30 and d8..d15 to [x0], sp through x9; the same loads from [x1]; ret.
+    rt_store_u64(at, 0u64, 0xa901_5815_a900_5013u64);
+    rt_store_u64(at, 8u64, 0xa903_6819_a902_6017u64);
+    rt_store_u64(at, 16u64, 0xa905_781d_a904_701bu64);
+    rt_store_u64(at, 24u64, 0xf900_3009_9100_03e9u64);
+    rt_store_u64(at, 32u64, 0x6d07_ac0a_6d06_a408u64);
+    rt_store_u64(at, 40u64, 0x6d09_bc0e_6d08_b40cu64);
+    rt_store_u64(at, 48u64, 0xa941_5835_a940_5033u64);
+    rt_store_u64(at, 56u64, 0xa943_6839_a942_6037u64);
+    rt_store_u64(at, 64u64, 0xa945_783d_a944_703bu64);
+    rt_store_u64(at, 72u64, 0x9100_013f_f940_3029u64);
+    rt_store_u64(at, 80u64, 0x6d47_ac2a_6d46_a428u64);
+    rt_store_u64(at, 88u64, 0x6d49_bc2e_6d48_b42cu64);
+    rt_store_u64(at, 96u64, 0x0000_0000_d65f_03c0u64);
+    if provide { RtSys } { RtSys.mprotect(at, VT_HEADER_BYTES, PROT_READ | VT_PROT_EXEC) } != 0i32 {
+        let _ = provide { RtSys } { RtSys.munmap(at, VT_HEADER_BYTES) };
+        return 0u64
+    }
+    at
+}
+
 /// `uc_stack.ss_sp`, `ss_size` and `uc_link` offsets in a `ucontext_t`.
 priv fn vt_uc_offsets() -> (u64, u64, u64) {
     if std.os.linux() { (16u64, 32u64, 8u64) } else { (8u64, 16u64, 32u64) }
@@ -257,6 +313,9 @@ priv fn vt_arm(rec: u64, code: u64, env: u64, pay: u64, live: u64) {
 pub fn vt_new(code: u64, env: u64, pay: u64, live: u64) -> u64 {
     if std.os.target() is .Windows | .Wasm { return 0u64 }
     if pay > VT_STACK_BYTES / 2u64 { return 0u64 }
+    // Every record of a process switches the same way, so the page that says how comes first.
+    let g: u64 = vt_page_ensure();
+    if g == 0u64 { return 0u64 }
     let env_cap: u64 = max_u64(vt_env_bytes(pay), VT_ENV_MIN);
     let bytes = VT_HEADER_BYTES + VT_GUARD_BYTES + VT_STACK_BYTES
     let rec: u64 = provide { RtSys } { RtSys.mmap(0u64, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64) }
@@ -276,6 +335,9 @@ pub fn vt_new(code: u64, env: u64, pay: u64, live: u64) -> u64 {
     if false { let _ = vt_entry(); () }
     let entry = std.ffi.CFn.raw(provide { VtEntrySys } { VtEntrySys.entry() })
     provide { VtCtxSys } { VtCtxSys.make(ctx, entry, 0i32) }
+    rt_store_u64(rec, VT_SW, rt_load_u64(g, VTG_SWITCH))
+    rt_store_u64(rec, VT_SELF_JB + VT_SW_LR, entry)
+    rt_store_u64(rec, VT_SELF_JB + VT_SW_SP, rec + bytes - env_cap)
     rec
 }
 
@@ -326,7 +388,10 @@ priv fn vt_run(rec: u64) -> u64 {
     let started: bool = rt_load_u64(rec, VT_STARTED) != 0u64;
     rt_store_u64(rec, VT_STARTED, 1u64)
     rt_store_u64(rec, VT_CJB, rec + VT_CARRIER_JB)
-    if provide { VtJmpSys } { VtJmpSys.save(rec + VT_CARRIER_JB) } == 0i32 {
+    let sw: u64 = rt_load_u64(rec, VT_SW);
+    if sw != 0u64 {
+        let _ = provide { VtSwitchCall } { VtSwitchCall.call(sw, rec + VT_CARRIER_JB, rec + VT_SELF_JB) };
+    } else if provide { VtJmpSys } { VtJmpSys.save(rec + VT_CARRIER_JB) } == 0i32 {
         if started {
             provide { VtJmpSys } { VtJmpSys.jump(rec + VT_SELF_JB, 1i32) }
         } else {
@@ -349,7 +414,10 @@ pub fn vt_suspend() {
 /// Saves running vthread `rec`'s registers and jumps to its carrier, inside [[vt_run]];
 /// returns when it is resumed.
 priv fn vt_switch_out(rec: u64) {
-    if provide { VtJmpSys } { VtJmpSys.save(rec + VT_SELF_JB) } == 0i32 {
+    let sw: u64 = rt_load_u64(rec, VT_SW);
+    if sw != 0u64 {
+        let _ = provide { VtSwitchCall } { VtSwitchCall.call(sw, rec + VT_SELF_JB, rt_load_u64(rec, VT_CJB)) };
+    } else if provide { VtJmpSys } { VtJmpSys.save(rec + VT_SELF_JB) } == 0i32 {
         provide { VtJmpSys } { VtJmpSys.jump(rt_load_u64(rec, VT_CJB), 1i32) }
     }
 }
@@ -388,7 +456,10 @@ priv fn vt_switch_to(rec: u64, next: u64) {
     rt_store_u64(next, VT_CJB, rt_load_u64(rec, VT_CJB));
     vt_tls_switch(rec + VT_SAVED, next + VT_SAVED);
     rt_store_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR, next);
-    if provide { VtJmpSys } { VtJmpSys.save(rec + VT_SELF_JB) } == 0i32 {
+    let sw: u64 = rt_load_u64(rec, VT_SW);
+    if sw != 0u64 {
+        let _ = provide { VtSwitchCall } { VtSwitchCall.call(sw, rec + VT_SELF_JB, next + VT_SELF_JB) };
+    } else if provide { VtJmpSys } { VtJmpSys.save(rec + VT_SELF_JB) } == 0i32 {
         provide { VtJmpSys } { VtJmpSys.jump(next + VT_SELF_JB, 1i32) }
     }
 }
@@ -503,8 +574,11 @@ priv fn vt_page_ensure() -> u64 {
     let cpus: u64 = if limit != 0u64 { limit } else { cpu_count() };
     rt_store_u64(got, VTG_CARRIERS, if cpus == 0u64 { 1u64 } else if cpus > VT_MAX_CARRIERS { VT_MAX_CARRIERS } else { cpus });
     rt_store_u64(got, VTG_HOOK, rt_job_parts_fn(|| -> () { vt_hook_run() }).0);
+    let sw: u64 = vt_switch_code();
+    rt_store_u64(got, VTG_SWITCH, sw);
     let (old, won): (u64, bool) = std.rt.atomic_cas_at<u64>(root_at(ROOT_VT_PAGE), 0u64, got, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
     if won { return got }
+    if sw != 0u64 { let _ = provide { RtSys } { RtSys.munmap(sw, VT_HEADER_BYTES) }; () }
     let _ = provide { RtSys } { RtSys.munmap(got, VT_PAGE_BYTES) };
     old
 }

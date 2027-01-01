@@ -96,3 +96,48 @@ test "job nodes come back for later forks, and the shared stack stays within its
     }
     assert sum.load(std.sync.Ordering.Relaxed) == jobs * (jobs + 1u64)
 }
+
+/// Ten integer and eight float sums carried through `rounds` steps from `seed`, with a switch to
+/// the carrier before each step when `park`; as one integer and one float.
+@overflow(wrap)
+fn vt_test_carry(seed: u64, rounds: u64, park: bool) -> (u64, f64) {
+    let a = seed; let b = seed + 1u64; let c = seed + 2u64; let d = seed + 3u64; let e = seed + 4u64
+    let f = seed + 5u64; let g = seed + 6u64; let h = seed + 7u64; let i = seed + 8u64; let j = seed + 9u64
+    let p = seed.to_f64(); let q = p + 0.5; let r = p + 1.5; let s = p + 2.5
+    let t = p + 3.5; let u = p + 4.5; let v = p + 5.5; let w = p + 6.5
+    for k in 0..rounds {
+        if park { vt_suspend() }
+        a = a + (b ^ k); b = b + (c ^ k); c = c + (d ^ k); d = d + (e ^ k); e = e + (f ^ k)
+        f = f + (g ^ k); g = g + (h ^ k); h = h + (i ^ k); i = i + (j ^ k); j = j + (a ^ k)
+        p = p + q * 0.5; q = q + r * 0.5; r = r + s * 0.5; s = s + t * 0.5
+        t = t + u * 0.5; u = u + v * 0.5; v = v + w * 0.5; w = w + p * 0.5
+    }
+    (a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ i ^ j, p + q + r + s + t + u + v + w)
+}
+
+test "two vthreads that take turns each keep the integers and floats they carry across a switch" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let seeds = std.sync.Atomic.new(100u64)
+    let good = std.sync.Atomic.new(0u64)
+    let job = rt_job_parts_fn(|| -> () {
+        let seed = seeds.fetch_add(6900u64, std.sync.Ordering.Relaxed)
+        let got = vt_test_carry(seed, 40u64, true)
+        let want = vt_test_carry(std.u64.black_box(seed), 40u64, false)
+        if got.0 == want.0 && got.1 == want.1 {
+            let _ = good.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        }
+    })
+    let x = vt_new(job.0, job.1, job.2, 0u64)
+    let y = vt_new(job.0, job.1, job.2, 0u64)
+    assert x != 0u64 && y != 0u64
+    for _ in 0..40u64 {
+        assert !vt_resume(x)
+        assert !vt_resume(y)
+    }
+    assert vt_resume(x)
+    assert vt_resume(y)
+    assert good.load(std.sync.Ordering.Relaxed) == 2u64
+    let _ = std.u64.black_box(job.2)
+    vt_free(x)
+    vt_free(y)
+}

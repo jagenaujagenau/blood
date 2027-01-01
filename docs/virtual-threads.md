@@ -1,6 +1,6 @@
 # Virtual threads
 
-Status: phases 1 and 2 implemented on macOS arm64 (branch `virtual-threads`); phases 3 and 4 open.
+Status: phases 1 and 2 implemented on macOS and Linux arm64 (branch `virtual-threads`); phase 3 open.
 
 ## Why
 
@@ -43,7 +43,7 @@ fn serve_one(i: u64) needs { std.sys.Clock } {
 | Piece | Where | What it does |
 |---|---|---|
 | vthread record | `std/rt/vthread.blood` | One mmap: header, saved registers, start context, guard page, stack (256 KiB reserved, committed on touch) |
-| Switch | `std/rt/vthread.blood` | libc `makecontext` to start, `_setjmp`/`_longjmp` to switch; no compiler change |
+| Switch | `std/rt/vthread.blood` | libc `makecontext` to start, `_setjmp`/`_longjmp` to switch. Linux arm64 maps a 25-instruction routine instead: glibc's `longjmp` unbalances the CPU's return stack, 5 ns a frame above each switch |
 | Carriers | `std/rt/vthread.blood` | `W` OS threads (CPU count, at most 64), each with a run queue, a timer list and an idle futex word |
 | Wait table | `std/rt/vthread.blood` | 1,024 buckets of parked vthreads keyed by futex address, on one page at `ROOT_VT_PAGE` |
 | Park hook | `std.rt.park_u32`, `std.rt.park_u32_timeout` | On a vthread, parks the vthread instead of the OS thread |
@@ -55,10 +55,9 @@ fn serve_one(i: u64) needs { std.sys.Clock } {
 unhooked futex primitives. Every `std.sync` type, `park_point`, `blocking_wait` and the channel
 waits go through the hookable `park_u32` / `wake_*_u32` wrappers.
 
-The hooks do not call the vthread runtime directly. They leave a request in `RtTls` words and
-call `std.rt.enter_blocking`, which calls the hook stored on the `ROOT_VT_PAGE` page. The compiler
-treats `enter_blocking` as a runtime boundary, so a package with `caps: []` can still lock
-a `Mutex` or provide `Tasks.Deterministic`, pure tests stay on VM fibers, and a binary that never
+The hooks leave a request in `RtTls` words and call `std.rt.enter_blocking`, which calls the hook stored on the `ROOT_VT_PAGE` page. The compiler
+treats `enter_blocking` as a runtime boundary, so a package with `caps: []` can still lock a
+`Mutex` or provide `Tasks.Deterministic`, pure tests stay on VM fibers, and a binary that never
 forks a vthread does not link the runtime. A direct call failed all three (measured:
 `std/tasks_tests.blood` refused `Tasks.Deterministic` for lack of `.Scheduler`).
 `shortcut: requests ride enter_blocking, give them their own RT_PROCESS_BOUNDARIES entry once a release carries one.`
@@ -166,7 +165,7 @@ thread. A park a cancel may end waits in one of two lock-free slots on its scope
 |---|---|
 | Retrofit `PoolTasks` so every job runs on a vthread | The pool's token lending, helping joins and 12k lines of `std/rt/sync.blood` assume a job runs to completion on its thread. A separate layer measures the idea first. |
 | Stackless continuations (`compiler/bir/suspends.blood`, `WAIT_BACKEND_CONT`) | The suspend inference exists, the lowering does not: compiler work on every backend and the BIR VM. |
-| A compiler intrinsic for the switch (inline asm, about 5 ns) | `std` must build with the pinned release compiler, so a new intrinsic waits a release. `_setjmp`/`_longjmp` save registers only; `swapcontext` also saved the signal mask, four system calls a switch on macOS. `shortcut: libc setjmp switch, replace with an intrinsic once a release carries one.` |
+| A compiler intrinsic for the switch (inline asm, about 5 ns) | `std` builds with the pinned release compiler, so an intrinsic waits a release. `swapcontext` saves the signal mask, four system calls a switch. `shortcut: libc setjmp switch and a mapped routine, replace both with an intrinsic.` |
 | Per-vthread arena | Arena memory exists only inside `provide { std.mem.Arena }` blocks, so pinning there (rule 4) is rare. |
 
 ## Phases
@@ -176,4 +175,4 @@ thread. A park a cancel may end waits in one of two lock-free slots on its scope
    Done; `std/tasks_virtual_tests.blood`, `std/rt/vthread_tests.blood`.
 3. A `blood-virtual` variant in `bench/scheduler-eval` for `w3`, `w4`, `w5` and `w8`, measured
    against `blood-pool` and Go.
-4. Linux (arm64 and x86-64 under Docker) layout check and tests.
+4. Linux: arm64 done under Docker (both suites); x86-64 open.
