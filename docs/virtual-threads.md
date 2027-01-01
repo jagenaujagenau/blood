@@ -6,10 +6,9 @@ Status: phases 1 and 2 implemented on macOS arm64 (branch `virtual-threads`); ph
 
 Blood functions already have no color. `ch.recv()`, `Mutex.with` and `std.sys.Clock.sleep` block
 in the same way at every call site, and a helper that waits needs `std.sys.Clock`, not `Tasks`
-(see `w3_task` in `bench/scheduler-eval/blood/w3_mixed_blocking.blood`). Bob Nystrom's
+(see `w3_task` in `bench/scheduler-eval/blood/w3_mixed_blocking.blood`).
 [What Color is Your Function?](https://journal.stuffwithstuff.com/2015/02/01/what-color-is-your-function/)
-argues that this is the property worth keeping, and that Go keeps it by making a blocked call cheap
-instead of making it `async`.
+argues for keeping that, as Go does by making a blocked call cheap.
 
 Blood keeps the property, but under `PoolTasks` a blocked task still costs an OS thread: the pool
 hands its runnable token to another 8 MiB-reserved OS thread, up to `Tasks.carrier_limit()`.
@@ -90,13 +89,14 @@ pages) and unmaps the rest.
 
 ### Placement
 
-`vt_fork` queues a job, unstarted, on the forker's carrier (the first one for a thread that is
-not a vthread). The carrier that starts it gives it a record and keeps it (rule 1). An idle
+`vt_fork` pushes a job, unstarted, onto the inbox of the forker's carrier (the first one for a
+thread that is not a vthread) with one CAS. The carrier that starts it gives it a record and keeps it (rule 1). An idle
 carrier takes unstarted jobs only: half of those behind a running vthread, or a lone one after
 that run has lasted 100 us, so a pair that talks over a channel shares a carrier and trades the
 thread by handoff (rule 2). A carrier that hosts a vthread offers a burst (three forked jobs
 or more) to empty carriers for 100 us: two vthreads that both want to run would share it for
-good.
+good. An idle carrier naps 100 us and looks again before it sleeps. Nobody wakes a thief while
+one naps, and at most half as many carriers look for jobs as are awake.
 
 ### Rules
 
@@ -162,8 +162,8 @@ thread. Nothing in the scope, box or cancel code changes.
 
 | Design | Why not now |
 |---|---|
-| Retrofit `PoolTasks` so every job runs on a vthread | The pool's token lending, helping joins and 12k lines of `std/rt/sync.blood` assume a job runs to completion on its thread. A separate layer measures the idea first. If it wins on `bench/scheduler-eval`, it replaces `PoolTasks` and the pool is deleted (one canonical scheduler). |
-| Stackless continuations (`compiler/bir/suspends.blood`, `WAIT_BACKEND_CONT`) | The suspend inference exists; the lowering does not. It is compiler work on every backend and on the BIR VM. Stackful vthreads need none, and can later switch to it where it lands. |
+| Retrofit `PoolTasks` so every job runs on a vthread | The pool's token lending, helping joins and 12k lines of `std/rt/sync.blood` assume a job runs to completion on its thread. A separate layer measures the idea first; if it wins, it replaces the pool. |
+| Stackless continuations (`compiler/bir/suspends.blood`, `WAIT_BACKEND_CONT`) | The suspend inference exists; the lowering does not. It is compiler work on every backend and on the BIR VM. Stackful vthreads need none. |
 | A compiler intrinsic for the switch (inline asm, about 5 ns) | `std` must build with the pinned release compiler, so a new intrinsic waits a release. `_setjmp`/`_longjmp` save registers only; `swapcontext` also saved the signal mask, four system calls a switch on macOS. `shortcut: libc setjmp switch, replace with an intrinsic once a release carries one.` |
 | Per-vthread arena | Arena memory exists only inside `provide { std.mem.Arena }` blocks, so pinning there (rule 4) is rare. |
 
