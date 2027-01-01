@@ -9,14 +9,14 @@
 /// `docs/virtual-threads.md`.
 namespace std.rt;
 
-/// Word 58 of [[RtTls]]: the record of the vthread running on this carrier, else `0`.
-pub const TLS_VT_CUR: u64 = 464u64;
-/// Words 59..62 of [[RtTls]]: a request to the vthread runtime and its three arguments, passed
-/// across [[enter_blocking]] ([[vt_call]]). `TLS_VT_ARG0` carries the answer back.
-priv const TLS_VT_REQ: u64 = 472u64;
-priv const TLS_VT_ARG0: u64 = 480u64;
-priv const TLS_VT_ARG1: u64 = 488u64;
-priv const TLS_VT_ARG2: u64 = 496u64;
+/// Word 60 of [[RtTls]]: the record of the vthread running on this carrier, else `0`.
+pub const TLS_VT_CUR: u64 = 480u64;
+/// Words 61..63 of [[RtTls]]: a request to the vthread runtime and its arguments, passed across
+/// [[enter_blocking]] ([[vt_call]]). `TLS_VT_REQ` holds the op in its high half and a `u32`
+/// argument in its low half. `TLS_VT_ARG0` carries the answer back.
+priv const TLS_VT_REQ: u64 = 488u64;
+priv const TLS_VT_ARG0: u64 = 496u64;
+priv const TLS_VT_ARG1: u64 = 504u64;
 priv const VT_REQ_PARK: u64 = 1u64;
 priv const VT_REQ_WAKE: u64 = 2u64;
 priv const VT_REQ_SLEEP: u64 = 3u64;
@@ -57,9 +57,9 @@ priv const VT_BASE_EXPORT: u64 = 104u64;
 priv const VT_BASE_ARENA: u64 = 112u64;
 priv const VT_SLEEP: u64 = 120u64;
 priv const VT_SAVED: u64 = 128u64;
-priv const VT_SAVED_WORDS: u64 = 12u64;
-priv const VT_ENV_CAP: u64 = 224u64;
-priv const VT_STARTED: u64 = 232u64;
+priv const VT_SAVED_WORDS: u64 = 14u64;
+priv const VT_ENV_CAP: u64 = 240u64;
+priv const VT_STARTED: u64 = 248u64;
 /// Saved registers, the carrier's while the vthread runs and the vthread's while it does not.
 /// 512 bytes each covers the largest `jmp_buf` (312 bytes on Linux arm64).
 priv const VT_CARRIER_JB: u64 = 1024u64;
@@ -175,6 +175,9 @@ priv fn vt_arm(rec: u64, code: u64, env: u64, pay: u64, live: u64) {
     rt_store_u64(rec, VT_CODE, code)
     rt_store_u64(rec, VT_ENV, env_at)
     rt_store_u64(rec, VT_LIVE, live)
+    // A backtrace on the vthread walks its own stack ([[capture_backtrace_from]]).
+    rt_store_u64(rec, VT_SAVED + 96u64, rec + VT_HEADER_BYTES + VT_GUARD_BYTES)
+    rt_store_u64(rec, VT_SAVED + 104u64, rec + rt_load_u64(rec, VT_BYTES_OFF))
 }
 
 /// A freshly mapped vthread record that will run `code` over a copy of the `pay`-byte packet at
@@ -231,6 +234,8 @@ priv fn vt_tls_exchange(rec: u64) {
     vt_swap_tls(tls, TLS_POOL_ROOT_TAG, rec, 8u64);
     vt_swap_tls(tls, TLS_CANCEL_WAIT, rec, 9u64);
     vt_swap_tls(tls, std.sync.TLS_EXPORT_DEPTH, rec, 10u64);
+    vt_swap_tls(tls, TLS_STACK_LO, rec, 12u64);
+    vt_swap_tls(tls, TLS_STACK_HI, rec, 13u64);
     let scope: u64 = rt_state_get(STATE_ACTIVE_SCOPE);
     rt_state_set(STATE_ACTIVE_SCOPE, rt_load_u64(rec, VT_SAVED + 88u64));
     rt_store_u64(rec, VT_SAVED + 88u64, scope)
@@ -607,11 +612,10 @@ pub fn vt_fork(live: u64, code: u64, env: u64, pay: u64) -> bool {
 /// Hands request `op` to the vthread runtime through [[enter_blocking]] and the page's hook behind
 /// it. Whether the runtime handled it.
 @inline
-priv fn vt_call(op: u64, a0: u64, a1: u64, a2: u64) -> bool {
+priv fn vt_call(op: u64, a0: u64, a1: u32, a2: u64) -> bool {
     task_tls_write(TLS_VT_ARG0, a0);
-    task_tls_write(TLS_VT_ARG1, a1);
-    task_tls_write(TLS_VT_ARG2, a2);
-    task_tls_write(TLS_VT_REQ, op);
+    task_tls_write(TLS_VT_ARG1, a2);
+    task_tls_write(TLS_VT_REQ, (op << 32u64) | a1.to_u64());
     let _ = enter_blocking(.Readiness);
     task_tls_read(TLS_VT_ARG0) != 0u64
 }
@@ -620,10 +624,11 @@ priv fn vt_call(op: u64, a0: u64, a1: u64, a2: u64) -> bool {
 @overflow(wrap)
 priv fn vt_hook_run() {
     let tls: u64 = rt_tls_addr<RtTls>();
-    let op: u64 = rt_load_u64(tls, TLS_VT_REQ);
+    let req: u64 = rt_load_u64(tls, TLS_VT_REQ);
+    let op: u64 = req >> 32u64;
+    let a1: u64 = req & 0xFFFF_FFFFu64;
     let a0: u64 = rt_load_u64(tls, TLS_VT_ARG0);
-    let a1: u64 = rt_load_u64(tls, TLS_VT_ARG1);
-    let a2: u64 = rt_load_u64(tls, TLS_VT_ARG2);
+    let a2: u64 = rt_load_u64(tls, TLS_VT_ARG1);
     rt_store_u64(tls, TLS_VT_REQ, 0u64);
     let rec: u64 = rt_load_u64(tls, TLS_VT_CUR);
     let ok: bool = if op == VT_REQ_WAKE {
@@ -645,7 +650,7 @@ priv fn vt_hook_run() {
 @inline
 pub fn vt_park(addr: u64, expected: u32, timeout_ns: u64) -> bool {
     if task_tls_read(TLS_VT_CUR) == 0u64 { return false }
-    vt_call(VT_REQ_PARK, addr, expected.to_u64(), timeout_ns)
+    vt_call(VT_REQ_PARK, addr, expected, timeout_ns)
 }
 
 /// [[vt_park]] for vthread `rec`. Pinned, so `false`, while it sits in an `@export` frame it
@@ -699,7 +704,7 @@ pub fn vt_wake(addr: u64, all: bool) -> bool {
     if g == 0u64 { return false }
     std.sync.fence(std.sync.Ordering.SeqCst);
     if std.rt.atomic_load_at<u64>(g + VTG_WAITERS, std.sync.Ordering.SeqCst) == 0u64 { return false }
-    vt_call(VT_REQ_WAKE, addr, if all { 1u64 } else { 0u64 }, 0u64)
+    vt_call(VT_REQ_WAKE, addr, if all { 1u32 } else { 0u32 }, 0u64)
 }
 
 /// [[vt_wake]] once waiters exist. A waiter is claimed by CAS out of [[VT_PARKED]]; one a timer
@@ -739,7 +744,7 @@ priv fn vt_wake_on(g: u64, addr: u64, all: bool) -> bool {
 @inline
 pub fn vt_sleep(ns: u64) -> bool {
     if task_tls_read(TLS_VT_CUR) == 0u64 { return false }
-    vt_call(VT_REQ_SLEEP, ns, 0u64, 0u64)
+    vt_call(VT_REQ_SLEEP, ns, 0u32, 0u64)
 }
 
 @overflow(wrap)

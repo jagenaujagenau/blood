@@ -141,3 +141,23 @@ test "VirtualTasks: a trap inside a vthread job ends the process with the job's 
         std.test.expect_trap_msg("std.tasks.task_box_check", vt_trap_body)
     }
 }
+
+@inline(never)
+priv fn vt_backtrace_depth() -> u64 {
+    let out: [u64; 16] = [0; 16]
+    std.u64.black_box(std.debug.capture_backtrace(mut out))
+}
+
+@timeout(ms: 30000)
+test "VirtualTasks: a backtrace inside a vthread walks the vthread's stack" {
+    if vt_unsupported() { return }
+    provide { Tasks = std.tasks.VirtualTasks } {
+        let (first, second): (u64, u64) = scope {
+            let a = fork { vt_backtrace_depth() * vt_on_vthread() }
+            let first = a.join_ok()
+            let b = fork { vt_backtrace_depth() * vt_on_vthread() }
+            (first, b.join_ok())
+        }
+        assert first >= 2 && second >= 2
+    }
+}

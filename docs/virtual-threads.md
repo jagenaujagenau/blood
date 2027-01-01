@@ -104,7 +104,8 @@ and warm pages. Past 64, a finished record is unmapped.
    blocking worker sets around `JobSys.run` (`std/rt/blocking.blood`): `TLS_POOL_RUN_HEAD`,
    `TLS_PENDING_BOX`, `TLS_PENDING_DROP`, `TLS_CANCEL_CELL`, `TLS_CANCEL_HUB`, `TLS_MASK_DEPTH`,
    `TLS_CONT_STATE`, `TLS_JOB_ID`, `TLS_POOL_ROOT_TAG`, `TLS_CANCEL_WAIT`, `TLS_EXPORT_DEPTH`,
-   plus `STATE_ACTIVE_SCOPE`. Per-thread `@budget` cells are not in the list.
+   plus `STATE_ACTIVE_SCOPE`, and `TLS_STACK_LO`/`TLS_STACK_HI` preset to the vthread's own stack so
+   a backtrace walks it. Per-thread `@budget` cells are not in the list.
 4. **A vthread that cannot switch safely pins its carrier.** The park falls through to the OS
    futex, exactly as today. It pins when it is inside an `@export` frame it entered itself
    (`TLS_EXPORT_DEPTH` above its baseline, or a `Mutex` linked there in `TLS_HELD_MUTEX`), or has
