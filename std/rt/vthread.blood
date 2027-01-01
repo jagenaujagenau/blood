@@ -1,7 +1,8 @@
 /// Virtual threads: tasks on small mmap'd stacks that a few carrier OS threads switch between.
 ///
 /// A vthread record is one mmap'd block: its job words, the carrier's saved context, its own
-/// saved context, then its stack above a guard page. Switches use libc `swapcontext`. The
+/// saved context, then its stack above a guard page. Switches use libc `swapcontext`. A finished
+/// record waits on its carrier for the next fork placed there ([[vt_recycle]]). The
 /// process-wide page ([[ROOT_VT_PAGE]]) holds the carriers and the futex wait table that
 /// `std.rt.park_u32`, `std.rt.wake_one_u32` and `std.rt.wake_all_u32` consult. The rules are in
 /// `docs/virtual-threads.md`.
@@ -20,13 +21,14 @@ priv const VT_REQ_WAKE: u64 = 2u64;
 priv const VT_REQ_SLEEP: u64 = 3u64;
 
 /// Vthread record header, one block of words at the start of the mapping:
-/// - `VT_CODE`, `VT_ENV`, `VT_LIVE`: the job, its env copy (at the top of the stack, `0` for
-///   none) and its scope's live word (`0` for a bare switch test).
+/// - `VT_CODE`, `VT_ENV`, `VT_LIVE`: the job, its env copy (above the stack, `0` for none) and
+///   its scope's live word (`0` for a bare switch test). Set again for each job the record runs.
 /// - `VT_BYTES_OFF`: the mapping's size.
 /// - `VT_STATE`: the one state word ([[VT_NEW]]..[[VT_DONE]]), moved only by store on the home
 ///   carrier's thread or by CAS from [[VT_PARKED]].
 /// - `VT_HOME`: the carrier that runs it, set once at placement.
-/// - `VT_QNEXT`: run-queue link (carrier lock), also the chain a waker collects.
+/// - `VT_QNEXT`: run-queue link (carrier lock), also the chain a waker collects and the link
+///   between a carrier's finished records.
 /// - `VT_WNEXT`, `VT_WPREV`, `VT_WADDR`: wait-table links and the futex address (bucket lock).
 /// - `VT_DEADLINE`, `VT_TNEXT`, `VT_TPREV`: timed park, on the home carrier's timer list (touched
 ///   only on that carrier's thread).
@@ -35,6 +37,7 @@ priv const VT_REQ_SLEEP: u64 = 3u64;
 /// - `VT_SLEEP`: the `u32` nobody wakes that [[vt_sleep]] parks on.
 /// - `VT_SAVED`: [[VT_SAVED_WORDS]] task words, the carrier's while the vthread runs and the
 ///   vthread's while it does not ([[vt_tls_exchange]]).
+/// - `VT_ENV_CAP`: bytes kept above the stack for env copies, fixed when the record is mapped.
 priv const VT_CODE: u64 = 0u64;
 priv const VT_ENV: u64 = 8u64;
 priv const VT_LIVE: u64 = 16u64;
@@ -53,6 +56,7 @@ priv const VT_BASE_ARENA: u64 = 112u64;
 priv const VT_SLEEP: u64 = 120u64;
 priv const VT_SAVED: u64 = 128u64;
 priv const VT_SAVED_WORDS: u64 = 12u64;
+priv const VT_ENV_CAP: u64 = 224u64;
 /// Saved contexts. 6 KiB each covers the largest `ucontext_t` (4,560 bytes on Linux arm64).
 priv const VT_CARRIER_CTX: u64 = 1024u64;
 priv const VT_SELF_CTX: u64 = 7168u64;
@@ -65,7 +69,7 @@ pub const VT_STACK_BYTES: u64 = 262144u64;
 priv const VT_MAKE_BYTES: u64 = 4096u64;
 
 /// `VT_STATE` values. `New` until placed; `Runnable` on its home queue; `Running` on its stack;
-/// `Parked` in the wait table; `Done` once its job reported.
+/// `Parked` in the wait table; `Done` once its job reported, until the record gets its next job.
 priv const VT_NEW: u64 = 0u64;
 priv const VT_RUNNABLE: u64 = 1u64;
 priv const VT_RUNNING: u64 = 2u64;
@@ -92,7 +96,8 @@ priv const VT_BUCKETS: u64 = 1024u64;
 
 /// A carrier: its queue lock and owner, the `u32` it idles on, the FIFO of runnable vthreads,
 /// whether it is about to park (`C_SLEEPING`), its start latch (`0` none, `1` starting, `2`
-/// running), and its timer list with the earliest deadline it may hold (`0` for none).
+/// running), its timer list with the earliest deadline it may hold (`0` for none), and its
+/// stack of finished records with their count (queue lock).
 priv const VT_CARRIER_BYTES: u64 = 128u64;
 priv const C_LOCK: u64 = 0u64;
 priv const C_IDLE: u64 = 4u64;
@@ -103,6 +108,16 @@ priv const C_SLEEPING: u64 = 32u64;
 priv const C_STARTED: u64 = 36u64;
 priv const C_TIMERS: u64 = 40u64;
 priv const C_TIMER_MIN: u64 = 48u64;
+priv const C_FREE: u64 = 56u64;
+priv const C_FREE_N: u64 = 64u64;
+/// Most finished records a carrier keeps. A kept record holds the pages its jobs touched: its
+/// header and the top of its stack, 32 KiB with 16 KiB pages, so about 2 MiB a carrier (at worst
+/// the whole 288 KiB record each, 18 MiB).
+/// shortcut: a kept record keeps every stack page a deep job touched, `madvise` them away when a
+/// profile shows the resident memory.
+priv const VT_CACHE_MAX: u64 = 64u64;
+/// Least env room a fresh record keeps, so a later fork with a larger packet can still reuse it.
+priv const VT_ENV_MIN: u64 = 256u64;
 
 /// A wait-table bucket: lock, owner, and the FIFO of vthreads parked on addresses hashing here.
 priv const VT_BUCKET_BYTES: u64 = 32u64;
@@ -128,30 +143,45 @@ priv fn vt_uc_offsets() -> (u64, u64, u64) {
     if std.os.linux() { (16u64, 32u64, 8u64) } else { (8u64, 16u64, 32u64) }
 }
 
-/// A vthread record that will run `code` over a copy of the `pay`-byte packet at `env`, counted
-/// on `live` (`0`: report to nobody), or `0` when the host refuses the mapping. The copy sits at
-/// the top of the stack, so the forking frame may return before the job runs.
+/// Bytes the env copy of a `pay`-byte packet takes above a record's stack.
+@inline
 @overflow(wrap)
-pub fn vt_new(code: u64, env: u64, pay: u64, live: u64) -> u64 {
-    if std.os.target() is .Windows | .Wasm { return 0u64 }
-    if pay > VT_STACK_BYTES / 2u64 { return 0u64 }
-    let env_bytes: u64 = if pay == 0u64 { 0u64 } else if pay <= JOB_INLINE { 48u64 } else { (pay + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64 };
-    let bytes = VT_HEADER_BYTES + VT_GUARD_BYTES + VT_STACK_BYTES
-    let rec: u64 = provide { RtSys } { RtSys.mmap(0u64, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64) }
-    if rec == 0u64 || rec == MAP_FAILED { return 0u64 }
-    let _ = provide { RtSys } { RtSys.mprotect(rec + VT_HEADER_BYTES, VT_GUARD_BYTES, 0) }
-    let env_at: u64 = if pay == 0u64 { 0u64 } else { rec + bytes - env_bytes };
+priv fn vt_env_bytes(pay: u64) -> u64 {
+    if pay == 0u64 { 0u64 } else if pay <= JOB_INLINE { 48u64 } else { (pay + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64 }
+}
+
+/// Gives record `rec`, fresh or finished, its next job: `code` over a copy of the `pay`-byte
+/// packet at `env` (which fits `VT_ENV_CAP`), counted on `live`.
+@overflow(wrap)
+priv fn vt_arm(rec: u64, code: u64, env: u64, pay: u64, live: u64) {
+    let env_at: u64 = if pay == 0u64 { 0u64 } else { rec + rt_load_u64(rec, VT_BYTES_OFF) - rt_load_u64(rec, VT_ENV_CAP) };
     if pay != 0u64 { rt_memcpy(env_at, 0u64, env, 0u64, pay) }
     rt_store_u64(rec, VT_CODE, code)
     rt_store_u64(rec, VT_ENV, env_at)
     rt_store_u64(rec, VT_LIVE, live)
+}
+
+/// A freshly mapped vthread record that will run `code` over a copy of the `pay`-byte packet at
+/// `env`, counted on `live` (`0`: report to nobody), or `0` when the host refuses the mapping.
+/// The copy sits above the stack, so the forking frame may return before the job runs.
+@overflow(wrap)
+pub fn vt_new(code: u64, env: u64, pay: u64, live: u64) -> u64 {
+    if std.os.target() is .Windows | .Wasm { return 0u64 }
+    if pay > VT_STACK_BYTES / 2u64 { return 0u64 }
+    let env_cap: u64 = max_u64(vt_env_bytes(pay), VT_ENV_MIN);
+    let bytes = VT_HEADER_BYTES + VT_GUARD_BYTES + VT_STACK_BYTES
+    let rec: u64 = provide { RtSys } { RtSys.mmap(0u64, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64) }
+    if rec == 0u64 || rec == MAP_FAILED { return 0u64 }
+    let _ = provide { RtSys } { RtSys.mprotect(rec + VT_HEADER_BYTES, VT_GUARD_BYTES, 0) }
     rt_store_u64(rec, VT_BYTES_OFF, bytes)
+    rt_store_u64(rec, VT_ENV_CAP, env_cap)
+    vt_arm(rec, code, env, pay, live)
     let ctx = rec + VT_SELF_CTX
     let _ = provide { VtCtxSys } { VtCtxSys.get(ctx) }
     let (sp_off, size_off, link_off) = vt_uc_offsets()
     // macOS `makecontext` zeroes the whole stack it is told about, which would touch every page.
     // So it is told only about the top [[VT_MAKE_BYTES]]; the frames grow down past that.
-    rt_store_u64(ctx, sp_off, rec + bytes - env_bytes - VT_MAKE_BYTES)
+    rt_store_u64(ctx, sp_off, rec + bytes - env_cap - VT_MAKE_BYTES)
     rt_store_u64(ctx, size_off, VT_MAKE_BYTES)
     rt_store_u64(ctx, link_off, 0u64)
     if false { let _ = vt_entry(); () }
@@ -216,38 +246,72 @@ pub fn vt_suspend() {
 pub fn vt_current() -> u64 { rt_load_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR) }
 
 /// Unmaps a finished vthread's record and stack.
-/// shortcut: no free-list of records, add one when a benchmark shows mmap/munmap in fork cost.
 pub fn vt_free(rec: u64) {
     if rec == 0u64 { return }
     let _ = provide { RtSys } { RtSys.munmap(rec, rt_load_u64(rec, VT_BYTES_OFF)) }
 }
 
+/// Keeps finished `rec` on its carrier `c` for [[vt_reuse]], or unmaps it once the carrier holds
+/// [[VT_CACHE_MAX]]. Its saved task words are cleared, as in a fresh record. Nothing else refers
+/// to a finished record: it left the wait table and the timer list when it last ran.
+@overflow(wrap)
+priv fn vt_recycle(c: u64, rec: u64) {
+    for slot: u64 in 0u64..VT_SAVED_WORDS { rt_store_u64(rec, VT_SAVED + (slot << 3u64), 0u64) }
+    pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
+    let kept: u64 = rt_load_u64(c, C_FREE_N);
+    if kept < VT_CACHE_MAX {
+        rt_store_u64(rec, VT_QNEXT, rt_load_u64(c, C_FREE));
+        rt_store_u64(c, C_FREE, rec);
+        rt_store_u64(c, C_FREE_N, kept + 1u64)
+    }
+    std.rt.mutex_unlock_at(c + C_LOCK, c + C_OWNER);
+    if kept >= VT_CACHE_MAX { vt_free(rec) }
+}
+
+/// Takes the record carrier `c` finished last, if its env room holds `env_bytes`; else `0`. Its
+/// stack is mapped and warm, and its context is already parked at the top of [[vt_entry]]'s loop.
+@overflow(wrap)
+priv fn vt_reuse(c: u64, env_bytes: u64) -> u64 {
+    pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
+    let rec: u64 = rt_load_u64(c, C_FREE);
+    let fits: bool = rec != 0u64 && rt_load_u64(rec, VT_ENV_CAP) >= env_bytes;
+    if fits {
+        rt_store_u64(c, C_FREE, rt_load_u64(rec, VT_QNEXT));
+        rt_store_u64(c, C_FREE_N, rt_load_u64(c, C_FREE_N) - 1u64)
+    }
+    std.rt.mutex_unlock_at(c + C_LOCK, c + C_OWNER);
+    if fits { rec } else { 0u64 }
+}
+
 /// A vthread's first frame: runs its job as a blocking worker runs one (a [[PoolRunFrame]] on
-/// `TLS_POOL_RUN_HEAD`), reports it on its live word like a blocking job, and leaves for good.
+/// `TLS_POOL_RUN_HEAD`), reports it on its live word like a blocking job, and switches away.
+/// Resumed after that, the record has a new job ([[vt_reuse]]), so it loops.
 @c_fn("blood_rt_vt_entry")
 pub fn vt_entry() -> u64 {
-    let rec = vt_current()
-    let live: u64 = rt_load_u64(rec, VT_LIVE)
-    let depth: u64 = tls_get(std.sync.TLS_EXPORT_DEPTH)
-    rt_store_u64(rec, VT_BASE_EXPORT, depth)
-    rt_store_u64(rec, VT_BASE_ARENA, rt_state_get(STATE_ARENA_WM))
-    let frame = PoolRunFrame {
-        cell: 0u64, scope_node: 0u64, page: rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64),
-        slot: BLOCKING_ENTRY_ARG, exec_depth: HELP_DEPTH_MAX, prev_help: 0u64,
-        prev_root_tag: 0u64, live, heap_env: 0u64, export_depth: depth, prev_job_id: 0u64,
-    };
-    let frame_a: u64 = run_frame_addr(frame);
-    tls_set(TLS_POOL_RUN_HEAD, frame_a)
-    provide { JobSys } { JobSys.run(rt_load_u64(rec, VT_CODE), rt_load_u64(rec, VT_ENV)) }
-    let trap: u8 = tls_take_job_trap()
-    tls_set(TLS_POOL_RUN_HEAD, 0u64)
-    let _ = std.u64.black_box(frame_a)
-    if live != 0u64 {
-        if trap != 0u8 { blocking_done_trap(live, trap) } else { blocking_done(live) }
+    loop {
+        let rec = vt_current()
+        if rec == 0u64 { break 0u64 }
+        let live: u64 = rt_load_u64(rec, VT_LIVE)
+        let depth: u64 = tls_get(std.sync.TLS_EXPORT_DEPTH)
+        rt_store_u64(rec, VT_BASE_EXPORT, depth)
+        rt_store_u64(rec, VT_BASE_ARENA, rt_state_get(STATE_ARENA_WM))
+        let frame = PoolRunFrame {
+            cell: 0u64, scope_node: 0u64, page: rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64),
+            slot: BLOCKING_ENTRY_ARG, exec_depth: HELP_DEPTH_MAX, prev_help: 0u64,
+            prev_root_tag: 0u64, live, heap_env: 0u64, export_depth: depth, prev_job_id: 0u64,
+        };
+        let frame_a: u64 = run_frame_addr(frame);
+        tls_set(TLS_POOL_RUN_HEAD, frame_a)
+        provide { JobSys } { JobSys.run(rt_load_u64(rec, VT_CODE), rt_load_u64(rec, VT_ENV)) }
+        let trap: u8 = tls_take_job_trap()
+        tls_set(TLS_POOL_RUN_HEAD, 0u64)
+        let _ = std.u64.black_box(frame_a)
+        if live != 0u64 {
+            if trap != 0u8 { blocking_done_trap(live, trap) } else { blocking_done(live) }
+        }
+        std.rt.atomic_store_at<u64>(rec + VT_STATE, VT_DONE, std.sync.Ordering.SeqCst)
+        vt_suspend()
     }
-    std.rt.atomic_store_at<u64>(rec + VT_STATE, VT_DONE, std.sync.Ordering.SeqCst)
-    vt_suspend()
-    0u64
 }
 
 /// The published runtime page, `0` until the first [[vt_fork]].
@@ -419,7 +483,7 @@ priv fn vt_idle(c: u64, wait_ns: u64) {
 }
 
 /// A carrier's body: fires due timers, runs the next runnable vthread until it parks or
-/// finishes, and idles when there is none.
+/// finishes (then keeps its record, [[vt_recycle]]), and idles when there is none.
 /// shortcut: carriers never retire, add an idle timeout when an embedder needs the threads back.
 @overflow(trap)
 pub fn vt_carrier_main(c: u64) -> u64 {
@@ -435,7 +499,7 @@ pub fn vt_carrier_main(c: u64) -> u64 {
             vt_idle(c, wait_ns);
             continue
         }
-        if vt_resume(rec) { vt_free(rec) }
+        if vt_resume(rec) { vt_recycle(c, rec) }
     }
 }
 
@@ -469,29 +533,30 @@ priv fn vt_carrier_up(c: u64) -> bool {
 }
 
 /// Starts `code` over a copy of the `pay`-byte packet at `env` as a vthread counted on `live`
-/// (the caller counted it already), placed round-robin on a carrier, where it stays. `false`,
-/// with nothing started and `live` untouched, when vthreads cannot run here (Windows, Wasm), the
-/// host refuses the stack mapping, or no carrier thread can start.
+/// (the caller counted it already), placed round-robin on a carrier, where it stays, in a record
+/// that carrier finished earlier when it has one. `false`, with nothing started and `live`
+/// untouched, when vthreads cannot run here (Windows, Wasm), the host refuses the stack mapping,
+/// or no carrier thread can start.
 @overflow(trap)
 pub fn vt_fork(live: u64, code: u64, env: u64, pay: u64) -> bool {
     if std.os.target() is .Windows | .Wasm { return false }
     // Joins and scope exits reach `blocking_wait` through the pool page's hook, so it must exist.
     let g: u64 = if pool_page() == 0u64 { 0u64 } else { vt_page_ensure() };
     if g == 0u64 { return false }
-    let rec: u64 = vt_new(code, env, pay, live);
-    if rec == 0u64 { return false }
     let n: u64 = rt_load_u64(g, VTG_CARRIERS);
     let start: u64 = std.rt.atomic_fetch_add_at<u64>(g + VTG_NEXT, 1u64, std.sync.Ordering.Relaxed);
     for k: u64 in 0u64..n {
         let c: u64 = g + VTG_CARRIER0 + (((start % n) + k) % n) * VT_CARRIER_BYTES;
         if vt_carrier_up(c) {
+            let kept: u64 = vt_reuse(c, vt_env_bytes(pay));
+            let rec: u64 = if kept != 0u64 { vt_arm(kept, code, env, pay, live); kept } else { vt_new(code, env, pay, live) };
+            if rec == 0u64 { return false }
             rt_store_u64(rec, VT_HOME, c);
             std.rt.atomic_store_at<u64>(rec + VT_STATE, VT_RUNNABLE, std.sync.Ordering.SeqCst);
             vt_ready(rec);
             return true
         }
     }
-    vt_free(rec);
     false
 }
 
