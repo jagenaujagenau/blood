@@ -41,6 +41,8 @@ priv const VT_REQ_SLEEP: u64 = 3u64;
 ///   vthread's while it does not ([[vt_tls_exchange]]).
 /// - `VT_ENV_CAP`: bytes kept above the stack for env copies, fixed when the record is mapped.
 /// - `VT_STARTED`: `0` until the first [[vt_resume]] enters the start context.
+/// - `VT_CJB`: the carrier registers it switches back to, its own `VT_CARRIER_JB` or those of the
+///   vthread that handed it the thread ([[vt_switch_to]]).
 priv const VT_CODE: u64 = 0u64;
 priv const VT_ENV: u64 = 8u64;
 priv const VT_LIVE: u64 = 16u64;
@@ -61,6 +63,7 @@ priv const VT_SAVED: u64 = 128u64;
 priv const VT_SAVED_WORDS: u64 = 14u64;
 priv const VT_ENV_CAP: u64 = 240u64;
 priv const VT_STARTED: u64 = 248u64;
+priv const VT_CJB: u64 = 256u64;
 /// Saved registers, the carrier's while the vthread runs and the vthread's while it does not.
 /// 512 bytes each covers the largest `jmp_buf` (312 bytes on Linux arm64).
 priv const VT_CARRIER_JB: u64 = 1024u64;
@@ -117,8 +120,9 @@ priv const VT_BUCKETS: u64 = 1024u64;
 /// is also read without it), the number of the run it is in (`C_BUSY`: `0` between runs, set
 /// under the queue lock from the `C_RUNS` counter), how many woken vthreads it picked in a row
 /// while an unstarted job waited (`C_TURN`), whether its unstarted jobs are a burst it leaves to
-/// empty carriers (`C_HOLD`: `0` no, `1` yes, else the monotonic time the offer ends; queue lock), and how many vthreads
-/// it started that have not finished (`C_LIVE`, its own thread only).
+/// empty carriers (`C_HOLD`: `0` no, `1` yes, else the monotonic time the offer ends; queue lock), how many vthreads
+/// it started that have not finished (`C_LIVE`, its own thread only), and how many parks there
+/// switched straight to the next vthread (`C_HANDOFFS`, written on its own thread only).
 priv const VT_CARRIER_BYTES: u64 = 192u64;
 priv const C_LOCK: u64 = 0u64;
 priv const C_IDLE: u64 = 4u64;
@@ -139,6 +143,7 @@ priv const C_TURN: u64 = 104u64;
 priv const C_RUNS: u64 = 112u64;
 priv const C_HOLD: u64 = 120u64;
 priv const C_LIVE: u64 = 128u64;
+priv const C_HANDOFFS: u64 = 136u64;
 /// How long one run must last before an idle carrier takes the only job waiting behind it
 /// ([[vt_idle]]): longer than a vthread's first run takes to reach its first park. Also how
 /// long a carrier leaves a burst of jobs to empty carriers ([[vt_next]]).
@@ -273,8 +278,12 @@ priv fn vt_tls_exchange(rec: u64) {
 }
 
 /// Runs vthread `rec` on this thread until it parks or finishes; `true` once it has finished.
+pub fn vt_resume(rec: u64) -> bool { vt_run(rec) != 0u64 }
+
+/// Runs vthread `rec` on this thread until a vthread switches back here: `rec`, or one that got
+/// the thread by a handoff since ([[vt_switch_to]]). Returns that vthread if it has finished, else `0`.
 @overflow(wrap)
-pub fn vt_resume(rec: u64) -> bool {
+priv fn vt_run(rec: u64) -> u64 {
     std.rt.atomic_store_at<u64>(rec + VT_STATE, VT_RUNNING, std.sync.Ordering.SeqCst);
     let tls: u64 = rt_tls_addr<RtTls>()
     let prev = rt_load_u64(tls, TLS_VT_CUR)
@@ -282,6 +291,7 @@ pub fn vt_resume(rec: u64) -> bool {
     vt_tls_exchange(rec)
     let started: bool = rt_load_u64(rec, VT_STARTED) != 0u64;
     rt_store_u64(rec, VT_STARTED, 1u64)
+    rt_store_u64(rec, VT_CJB, rec + VT_CARRIER_JB)
     if provide { VtJmpSys } { VtJmpSys.save(rec + VT_CARRIER_JB) } == 0i32 {
         if started {
             provide { VtJmpSys } { VtJmpSys.jump(rec + VT_SELF_JB, 1i32) }
@@ -289,9 +299,10 @@ pub fn vt_resume(rec: u64) -> bool {
             let _ = provide { VtCtxSys } { VtCtxSys.set(rec + VT_SELF_CTX) }
         }
     }
-    vt_tls_exchange(rec)
+    let back: u64 = rt_load_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR);
+    vt_tls_exchange(back)
     rt_store_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR, prev)
-    std.rt.atomic_load_at<u64>(rec + VT_STATE, std.sync.Ordering.SeqCst) == VT_DONE
+    if std.rt.atomic_load_at<u64>(back + VT_STATE, std.sync.Ordering.SeqCst) == VT_DONE { back } else { 0u64 }
 }
 
 /// Switches from the running vthread back to its carrier; returns when the carrier resumes it.
@@ -301,11 +312,53 @@ pub fn vt_suspend() {
     vt_switch_out(rec)
 }
 
-/// Saves running vthread `rec`'s registers and jumps to its carrier, inside [[vt_resume]];
-/// returns when a later [[vt_resume]] jumps back.
+/// Saves running vthread `rec`'s registers and jumps to its carrier, inside [[vt_run]];
+/// returns when it is resumed.
 priv fn vt_switch_out(rec: u64) {
     if provide { VtJmpSys } { VtJmpSys.save(rec + VT_SELF_JB) } == 0i32 {
-        provide { VtJmpSys } { VtJmpSys.jump(rec + VT_CARRIER_JB, 1i32) }
+        provide { VtJmpSys } { VtJmpSys.jump(rt_load_u64(rec, VT_CJB), 1i32) }
+    }
+}
+
+/// The vthread a park on carrier `c` hands the thread to: the head of `c`'s run queue, when the
+/// carrier would pick it next anyway ([[vt_next]]: no unstarted job waits there) and has no
+/// timer to fire first. `0` for none.
+@inline
+@overflow(wrap)
+priv fn vt_handoff_pick(c: u64) -> u64 {
+    if std.rt.atomic_load_at<u64>(c + C_HEAD, std.sync.Ordering.Relaxed) == 0u64
+        || std.rt.atomic_load_at<u64>(c + C_NEW_N, std.sync.Ordering.Relaxed) != 0u64
+        || rt_load_u64(c, C_TIMER_MIN) != 0u64
+    {
+        return 0u64
+    }
+    pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
+    let next: u64 = if rt_load_u64(c, C_NEW_HEAD) == 0u64 { rt_load_u64(c, C_HEAD) } else { 0u64 };
+    if next != 0u64 {
+        let after: u64 = rt_load_u64(next, VT_QNEXT);
+        rt_store_u64(c, C_HEAD, after);
+        if after == 0u64 { rt_store_u64(c, C_TAIL, 0u64) }
+    }
+    std.rt.mutex_unlock_at(c + C_LOCK, c + C_OWNER);
+    next
+}
+
+/// Switches from parking vthread `rec` straight to runnable `next` of the same carrier, with no
+/// pass through the carrier. `next` returns to the carrier registers `rec` would have (`VT_CJB`),
+/// and the carrier's run goes on ([[vt_run]]). A waker may have queued `rec` itself meanwhile:
+/// then it just runs on. Returns when `rec` is resumed.
+@overflow(wrap)
+priv fn vt_switch_to(rec: u64, next: u64) {
+    std.rt.atomic_store_at<u64>(next + VT_STATE, VT_RUNNING, std.sync.Ordering.SeqCst);
+    if next == rec { return }
+    let c: u64 = rt_load_u64(rec, VT_HOME);
+    std.rt.atomic_store_at<u64>(c + C_HANDOFFS, rt_load_u64(c, C_HANDOFFS) + 1u64, std.sync.Ordering.Relaxed);
+    rt_store_u64(next, VT_CJB, rt_load_u64(rec, VT_CJB));
+    vt_tls_exchange(rec);
+    vt_tls_exchange(next);
+    rt_store_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR, next);
+    if provide { VtJmpSys } { VtJmpSys.save(rec + VT_SELF_JB) } == 0i32 {
+        provide { VtJmpSys } { VtJmpSys.jump(next + VT_SELF_JB, 1i32) }
     }
 }
 
@@ -437,6 +490,19 @@ pub fn vt_width() -> u64 {
 pub fn vt_pinned_parks() -> u64 {
     let g: u64 = vt_page_loaded();
     if g == 0u64 { 0u64 } else { std.rt.atomic_load_at<u64>(g + VTG_PINNED, std.sync.Ordering.Relaxed) }
+}
+
+/// Parks that switched straight to the next runnable vthread of their carrier, with no pass
+/// through the carrier ([[vt_switch_to]]), since the process began.
+@overflow(wrap)
+pub fn vt_handoffs() -> u64 {
+    let g: u64 = vt_page_loaded();
+    if g == 0u64 { return 0u64 }
+    let sum: u64 = 0u64;
+    for i: u64 in 0u64..rt_load_u64(g, VTG_CARRIERS) {
+        sum += std.rt.atomic_load_at<u64>(g + VTG_CARRIER0 + i * VT_CARRIER_BYTES + C_HANDOFFS, std.sync.Ordering.Relaxed)
+    }
+    sum
 }
 
 /// Whether vthread `rec` is parked in the wait table now.
@@ -846,8 +912,9 @@ pub fn vt_carrier_main(c: u64) -> u64 {
             vt_idle(g, c, wait_ns);
             continue
         }
-        if vt_resume(rec) {
-            vt_recycle(c, rec);
+        let done: u64 = vt_run(rec);
+        if done != 0u64 {
+            vt_recycle(c, done);
             std.rt.atomic_store_at<u64>(c + C_LIVE, rt_load_u64(c, C_LIVE) - 1u64, std.sync.Ordering.Relaxed)
         }
         std.rt.atomic_store_at<u64>(c + C_BUSY, 0u64, std.sync.Ordering.SeqCst)
@@ -972,7 +1039,8 @@ pub fn vt_park(addr: u64, expected: u32, timeout_ns: u64) -> bool {
 ///
 /// Futex order: mark `Parked`, count the waiter (`SeqCst`), link under the bucket lock, then
 /// re-read the word. A waker that claims it from here on queues it on the home carrier, which
-/// is this thread, so it is resumed only after the switch below.
+/// is this thread, so it is resumed only after the switch below. The switch goes straight to the
+/// next runnable vthread when the carrier would pick that one anyway ([[vt_handoff_pick]]).
 @cold
 @overflow(wrap)
 priv fn vt_park_on(rec: u64, addr: u64, expected: u32, timeout_ns: u64) -> bool {
@@ -1002,7 +1070,8 @@ priv fn vt_park_on(rec: u64, addr: u64, expected: u32, timeout_ns: u64) -> bool 
     } else if timeout_ns != 0u64 {
         vt_timer_arm(c, rec, add_sat_u64(std.rt.monotonic_ns(), timeout_ns))
     }
-    vt_switch_out(rec);
+    let next: u64 = vt_handoff_pick(c);
+    if next == 0u64 { vt_switch_out(rec) } else { vt_switch_to(rec, next) }
     if rt_load_u64(rec, VT_DEADLINE) != 0u64 { vt_timer_unlink(c, rec) }
     true
 }
