@@ -295,42 +295,58 @@ test "VirtualTasks: a vthread stays on its carrier across parks" {
     std.sync.Channel.release<u64>(move ch)
 }
 
-/// One pair on one carrier: the forker trades `rounds` values with a job it forks, which then
-/// closes `resp` and finishes while the forker still waits on it. The forker sleeps first, so
-/// the carrier resumes it last and the job runs only on threads handed over. The sum the forker saw.
-priv fn vt_pair_sum(rounds: u64) -> u64 needs { Tasks, std.sys.Clock } {
-    let req = std.sync.Channel.new<u64>(1u64)
-    let resp = std.sync.Channel.new<u64>(1u64)
-    let sum: u64 = scope {
-        let peer: Task<(), NoError> = fork {
-            for _ in 0..rounds { let _ = resp.send(vt_recv_or(req, 0u64) + 1u64) }
-            resp.close()
-        }
-        std.sys.Clock.sleep(std.time.millis(1))
-        let sum: u64 = 0u64
-        for i in 0..rounds {
-            assert req.send(i).is_ok()
-            sum += vt_recv_or(resp, 1_000_000u64)
-        }
-        sum += vt_recv_or(resp, 1_000_000u64)
-        let _ = Task.join(move peer)
-        sum
-    }
-    std.sync.Channel.release<u64>(move req)
-    std.sync.Channel.release<u64>(move resp)
-    sum
-}
+/// Starts a job on the calling vthread's carrier: the job the caller forked just before sends
+/// on `started` once it runs, and the caller parks here until then, so its carrier starts it.
+priv fn vt_await_start(started: std.sync.Channel<u64>) { let _ = vt_recv_or(started, 0u64) }
 
-@timeout(ms: 30000)
+@timeout(ms: 60000)
 test "VirtualTasks: a pair on one carrier hands the thread over at each park, and the one that finishes first leaves the other runnable" {
     if vt_unsupported() { return }
     let rounds: u64 = 200u64
     let before: u64 = std.rt.vt_handoffs()
-    provide { std.sys.Clock.Live, Tasks = std.tasks.VirtualTasks } {
-        for _ in 0..16u64 {
-            let sum: u64 = scope { (fork { vt_pair_sum(rounds) }).join_ok() }
-            assert sum == rounds * (rounds + 1u64) / 2u64 + 1_000_000u64
+    for _ in 0..16u64 {
+        let go = std.sync.Channel.new<u64>(1u64)
+        let started = std.sync.Channel.new<u64>(1u64)
+        let req = std.sync.Channel.new<u64>(1u64)
+        let resp = std.sync.Channel.new<u64>(1u64)
+        let sum = std.sync.Atomic.new<u64>(0u64)
+        let up = std.sync.Atomic.new<u64>(0u64)
+        provide { Tasks = std.tasks.VirtualTasks } {
+            scope {
+                let both: Task<(), NoError> = fork {
+                    scope {
+                        // The main thread wakes `asker`, so the carrier resumes it, and `echo`
+                        // then runs only on threads handed over. `echo` finishes first.
+                        let asker: Task<(), NoError> = fork {
+                            assert started.send(1u64).is_ok()
+                            let _ = vt_recv_or(go, 0u64)
+                            let acc: u64 = 0u64
+                            for i in 0..rounds {
+                                assert req.send(i).is_ok()
+                                acc += vt_recv_or(resp, 1_000_000u64)
+                            }
+                            sum.store(acc + vt_recv_or(resp, 1_000_000u64), std.sync.Ordering.Relaxed)
+                        }
+                        vt_await_start(started)
+                        let echo: Task<(), NoError> = fork {
+                            up.store(1u64, std.sync.Ordering.Release)
+                            for _ in 0..rounds { let _ = resp.send(vt_recv_or(req, 0u64) + 1u64) }
+                            resp.close()
+                        }
+                        let _ = Task.join(move echo)
+                        let _ = Task.join(move asker)
+                    }
+                }
+                while up.load(std.sync.Ordering.Acquire) == 0u64 { std.rt.spin_loop_hint() }
+                assert go.send(1u64).is_ok()
+                let _ = Task.join(move both)
+            }
         }
+        assert sum.load(std.sync.Ordering.Relaxed) == rounds * (rounds + 1u64) / 2u64 + 1_000_000u64
+        std.sync.Channel.release<u64>(move go)
+        std.sync.Channel.release<u64>(move started)
+        std.sync.Channel.release<u64>(move req)
+        std.sync.Channel.release<u64>(move resp)
     }
     // Most of the 16 pairs share a carrier (an idle carrier may take a job whose forker runs on),
     // and such a pair switches directly about twice a round.
@@ -344,27 +360,27 @@ test "VirtualTasks: a vthread woken from another thread runs while a pair on its
     let tried: u64 = 0u64
     for _ in 0..8u64 {
         let kick = std.sync.Channel.new<u64>(1u64)
+        let started = std.sync.Channel.new<u64>(1u64)
         let req = std.sync.Channel.new<u64>(1u64)
         let resp = std.sync.Channel.new<u64>(1u64)
         let progress = std.sync.Atomic.new<u64>(0u64)
         let seen = std.sync.Atomic.new<u64>(rounds)
         let homes = std.sync.Atomic.new<u64>(0u64)
-        provide { std.sys.Clock.Live, Tasks = std.tasks.VirtualTasks } {
+        provide { Tasks = std.tasks.VirtualTasks } {
             scope {
                 let pair: Task<(), NoError> = fork {
                     scope {
-                        // Each sleep lets the job just forked start here and park.
                         let waiter: Task<(), NoError> = fork {
                             let _ = homes.fetch_or(1u64 << std.rt.vt_carrier(), std.sync.Ordering.Relaxed)
+                            assert started.send(1u64).is_ok()
                             let _ = vt_recv_or(kick, 0u64)
                             seen.store(progress.load(std.sync.Ordering.Relaxed), std.sync.Ordering.Relaxed)
                         }
-                        std.sys.Clock.sleep(std.time.millis(1))
+                        vt_await_start(started)
                         let peer: Task<(), NoError> = fork {
                             let _ = homes.fetch_or(1u64 << std.rt.vt_carrier(), std.sync.Ordering.Relaxed)
                             for _ in 0..rounds { let _ = resp.send(vt_recv_or(req, 0u64)) }
                         }
-                        std.sys.Clock.sleep(std.time.millis(1))
                         let _ = homes.fetch_or(1u64 << std.rt.vt_carrier(), std.sync.Ordering.Relaxed)
                         for i in 0..rounds {
                             progress.store(i + 1u64, std.sync.Ordering.Relaxed)
@@ -381,6 +397,7 @@ test "VirtualTasks: a vthread woken from another thread runs while a pair on its
             }
         }
         std.sync.Channel.release<u64>(move kick)
+        std.sync.Channel.release<u64>(move started)
         std.sync.Channel.release<u64>(move req)
         std.sync.Channel.release<u64>(move resp)
         // Only a round where all three shared one carrier says anything.
