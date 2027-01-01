@@ -121,8 +121,10 @@ priv const VT_BUCKETS: u64 = 1024u64;
 /// under the queue lock from the `C_RUNS` counter), how many woken vthreads it picked in a row
 /// while an unstarted job waited (`C_TURN`), whether its unstarted jobs are a burst it leaves to
 /// empty carriers (`C_HOLD`: `0` no, `1` yes, else the monotonic time the offer ends; queue lock), how many vthreads
-/// it started that have not finished (`C_LIVE`, its own thread only), and how many parks there
-/// switched straight to the next vthread (`C_HANDOFFS`, written on its own thread only).
+/// it started that have not finished (`C_LIVE`, its own thread only), how many parks there
+/// switched straight to the next vthread (`C_HANDOFFS`, written on its own thread only), and the
+/// FIFO of vthreads that a vthread running on it made runnable (`C_LOCAL_HEAD`, `C_LOCAL_TAIL`:
+/// its own thread only, so no lock; [[vt_next]] moves them behind `C_HEAD`'s).
 priv const VT_CARRIER_BYTES: u64 = 192u64;
 priv const C_LOCK: u64 = 0u64;
 priv const C_IDLE: u64 = 4u64;
@@ -144,6 +146,8 @@ priv const C_RUNS: u64 = 112u64;
 priv const C_HOLD: u64 = 120u64;
 priv const C_LIVE: u64 = 128u64;
 priv const C_HANDOFFS: u64 = 136u64;
+priv const C_LOCAL_HEAD: u64 = 144u64;
+priv const C_LOCAL_TAIL: u64 = 152u64;
 /// How long one run must last before an idle carrier takes the only job waiting behind it
 /// ([[vt_idle]]): longer than a vthread's first run takes to reach its first park. Also how
 /// long a carrier leaves a burst of jobs to empty carriers ([[vt_next]]).
@@ -320,26 +324,23 @@ priv fn vt_switch_out(rec: u64) {
     }
 }
 
-/// The vthread a park on carrier `c` hands the thread to: the head of `c`'s run queue, when the
-/// carrier would pick it next anyway ([[vt_next]]: no unstarted job waits there) and has no
-/// timer to fire first. `0` for none.
+/// The vthread a park on carrier `c` hands the thread to: the first one a vthread on `c` made
+/// runnable, when the carrier would pick it next anyway ([[vt_next]]: nothing else is queued
+/// there) and has no timer to fire first. `0` for none. Its own thread only, so no lock.
 @inline
 @overflow(wrap)
 priv fn vt_handoff_pick(c: u64) -> u64 {
-    if std.rt.atomic_load_at<u64>(c + C_HEAD, std.sync.Ordering.Relaxed) == 0u64
+    let next: u64 = rt_load_u64(c, C_LOCAL_HEAD);
+    if next == 0u64
+        || std.rt.atomic_load_at<u64>(c + C_HEAD, std.sync.Ordering.Relaxed) != 0u64
         || std.rt.atomic_load_at<u64>(c + C_NEW_N, std.sync.Ordering.Relaxed) != 0u64
         || rt_load_u64(c, C_TIMER_MIN) != 0u64
     {
         return 0u64
     }
-    pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
-    let next: u64 = if rt_load_u64(c, C_NEW_HEAD) == 0u64 { rt_load_u64(c, C_HEAD) } else { 0u64 };
-    if next != 0u64 {
-        let after: u64 = rt_load_u64(next, VT_QNEXT);
-        rt_store_u64(c, C_HEAD, after);
-        if after == 0u64 { rt_store_u64(c, C_TAIL, 0u64) }
-    }
-    std.rt.mutex_unlock_at(c + C_LOCK, c + C_OWNER);
+    let after: u64 = rt_load_u64(next, VT_QNEXT);
+    rt_store_u64(c, C_LOCAL_HEAD, after);
+    if after == 0u64 { rt_store_u64(c, C_LOCAL_TAIL, 0u64) }
     next
 }
 
@@ -384,7 +385,7 @@ pub fn vt_carrier_has_work() -> bool {
     let cur: u64 = task_tls_read(TLS_VT_CUR);
     if cur == 0u64 { return false }
     let c: u64 = rt_load_u64(cur, VT_HOME);
-    c != 0u64 && (std.rt.atomic_load_at<u64>(c + C_HEAD, std.sync.Ordering.Relaxed) != 0u64
+    c != 0u64 && (rt_load_u64(c, C_LOCAL_HEAD) != 0u64 || std.rt.atomic_load_at<u64>(c + C_HEAD, std.sync.Ordering.Relaxed) != 0u64
         || std.rt.atomic_load_at<u64>(c + C_NEW_N, std.sync.Ordering.Relaxed) != 0u64)
 }
 
@@ -581,11 +582,20 @@ priv fn vt_notify(c: u64) {
     if std.rt.atomic_load_at<u32>(c + C_SLEEPING, std.sync.Ordering.SeqCst) != 0u32 { std.rt.wake_one_u32_raw(c + C_IDLE) }
 }
 
-/// Queues runnable `rec` on its home carrier and wakes the carrier if it is about to sleep.
+/// Queues runnable `rec` on its home carrier and wakes the carrier if it is about to sleep. A
+/// vthread running on that carrier queues it on the carrier's own list instead: nobody else
+/// touches that list, and the carrier is awake.
 @overflow(wrap)
 priv fn vt_ready(rec: u64) {
     let c: u64 = rt_load_u64(rec, VT_HOME);
     rt_store_u64(rec, VT_QNEXT, 0u64);
+    let cur: u64 = vt_current();
+    if cur != 0u64 && rt_load_u64(cur, VT_HOME) == c {
+        let tail: u64 = rt_load_u64(c, C_LOCAL_TAIL);
+        if tail == 0u64 { rt_store_u64(c, C_LOCAL_HEAD, rec) } else { rt_store_u64(tail, VT_QNEXT, rec) }
+        rt_store_u64(c, C_LOCAL_TAIL, rec);
+        return
+    }
     pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
     let tail: u64 = rt_load_u64(c, C_TAIL);
     if tail == 0u64 { rt_store_u64(c, C_HEAD, rec) } else { rt_store_u64(tail, VT_QNEXT, rec) }
@@ -650,6 +660,7 @@ priv fn vt_wake_thief(g: u64, want: u64, offer: bool) {
 }
 
 /// The next vthread for carrier `c` to run, `0` for none, with `C_BUSY` set when there is one.
+/// It first moves the vthreads its own vthreads made runnable behind the queued ones.
 /// It takes a woken vthread first: a job it starts stays on `c` for good, and one it leaves
 /// can still start on an idle carrier ([[vt_steal]]). Every [[VT_START_EVERY]]th pick in a row
 /// starts a waiting job all the same, so woken vthreads never starve one. A carrier that already
@@ -664,6 +675,14 @@ priv fn vt_wake_thief(g: u64, want: u64, offer: bool) {
 priv fn vt_next(g: u64, c: u64) -> u64 {
     loop {
         pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
+        let local: u64 = rt_load_u64(c, C_LOCAL_HEAD);
+        if local != 0u64 {
+            let tail: u64 = rt_load_u64(c, C_TAIL);
+            if tail == 0u64 { rt_store_u64(c, C_HEAD, local) } else { rt_store_u64(tail, VT_QNEXT, local) }
+            rt_store_u64(c, C_TAIL, rt_load_u64(c, C_LOCAL_TAIL));
+            rt_store_u64(c, C_LOCAL_HEAD, 0u64);
+            rt_store_u64(c, C_LOCAL_TAIL, 0u64)
+        }
         let rec: u64 = rt_load_u64(c, C_HEAD);
         let node: u64 = rt_load_u64(c, C_NEW_HEAD);
         let left: u64 = rt_load_u64(c, C_NEW_N);

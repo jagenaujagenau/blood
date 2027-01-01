@@ -336,3 +336,58 @@ test "VirtualTasks: a pair on one carrier hands the thread over at each park, an
     // and such a pair switches directly about twice a round.
     assert std.rt.vt_handoffs() - before >= rounds * 2u64
 }
+
+@timeout(ms: 60000)
+test "VirtualTasks: a vthread woken from another thread runs while a pair on its carrier keeps trading" {
+    if vt_unsupported() { return }
+    let rounds: u64 = 300_000u64
+    let tried: u64 = 0u64
+    for _ in 0..8u64 {
+        let kick = std.sync.Channel.new<u64>(1u64)
+        let req = std.sync.Channel.new<u64>(1u64)
+        let resp = std.sync.Channel.new<u64>(1u64)
+        let progress = std.sync.Atomic.new<u64>(0u64)
+        let seen = std.sync.Atomic.new<u64>(rounds)
+        let homes = std.sync.Atomic.new<u64>(0u64)
+        provide { std.sys.Clock.Live, Tasks = std.tasks.VirtualTasks } {
+            scope {
+                let pair: Task<(), NoError> = fork {
+                    scope {
+                        // Each sleep lets the job just forked start here and park.
+                        let waiter: Task<(), NoError> = fork {
+                            let _ = homes.fetch_or(1u64 << std.rt.vt_carrier(), std.sync.Ordering.Relaxed)
+                            let _ = vt_recv_or(kick, 0u64)
+                            seen.store(progress.load(std.sync.Ordering.Relaxed), std.sync.Ordering.Relaxed)
+                        }
+                        std.sys.Clock.sleep(std.time.millis(1))
+                        let peer: Task<(), NoError> = fork {
+                            let _ = homes.fetch_or(1u64 << std.rt.vt_carrier(), std.sync.Ordering.Relaxed)
+                            for _ in 0..rounds { let _ = resp.send(vt_recv_or(req, 0u64)) }
+                        }
+                        std.sys.Clock.sleep(std.time.millis(1))
+                        let _ = homes.fetch_or(1u64 << std.rt.vt_carrier(), std.sync.Ordering.Relaxed)
+                        for i in 0..rounds {
+                            progress.store(i + 1u64, std.sync.Ordering.Relaxed)
+                            assert req.send(i).is_ok()
+                            let _ = vt_recv_or(resp, 0u64)
+                        }
+                        let _ = Task.join(move peer)
+                        let _ = Task.join(move waiter)
+                    }
+                }
+                while progress.load(std.sync.Ordering.Relaxed) < 1000u64 { std.rt.spin_loop_hint() }
+                assert kick.send(1u64).is_ok()
+                let _ = Task.join(move pair)
+            }
+        }
+        std.sync.Channel.release<u64>(move kick)
+        std.sync.Channel.release<u64>(move req)
+        std.sync.Channel.release<u64>(move resp)
+        // Only a round where all three shared one carrier says anything.
+        let mask: u64 = homes.load(std.sync.Ordering.Relaxed)
+        if mask & (mask - 1u64) != 0u64 { continue }
+        tried += 1u64
+        assert seen.load(std.sync.Ordering.Relaxed) < rounds
+    }
+    assert tried != 0u64
+}
