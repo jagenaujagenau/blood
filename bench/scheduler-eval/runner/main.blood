@@ -105,7 +105,7 @@ fn run_config(opts: Opts, row: Row, available: Vec<str>, host: HostInfo, base_en
     let failing: Vec<u64> = []
     let skipped: Vec<u64> = []
     for _ in 0..nv { runs_by_v.push([]); failing.push(0); skipped.push(0) }
-    let pool_unsupported = row.threads > BLOOD_SLOTS
+    let blood_unsupported = row.threads > BLOOD_SLOTS
     let timeout_ns: u64 = (opts.timeout_s * 1_000_000_000.0).to_u64()
     let total_rounds = opts.warmups + opts.runs
 
@@ -116,7 +116,7 @@ fn run_config(opts: Opts, row: Row, available: Vec<str>, host: HostInfo, base_en
         for pos in 0..nv {
             let vi = if rev { nv - 1 - pos } else { pos }
             let variant = variants[vi].clone()
-            if pool_unsupported && variant == V_POOL { continue }
+            if blood_unsupported && is_blood(variant) { continue }
             if failing[vi] >= 2 {
                 if !is_warmup { skipped[vi] += 1 }
                 continue
@@ -166,9 +166,9 @@ fn run_config(opts: Opts, row: Row, available: Vec<str>, host: HostInfo, base_en
         }
         let status = ""
         let detail: Option<str> = .None
-        if pool_unsupported && variant == V_POOL {
+        if blood_unsupported && is_blood(variant) {
             status = "UNSUPPORTED"
-            detail = .Some("pool has $BLOOD_SLOTS slots; this row needs ${row.threads}")
+            detail = .Some("$variant has $BLOOD_SLOTS slots; this row needs ${row.threads}")
         } else if n_bad == 0 && n_timed_ok == opts.runs {
             status = "OK"
         } else if n_timed_ok == 0 {
@@ -261,7 +261,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
             match t.error {
                 .Some(e) => missing_langs.push((t.lang.clone(), e.clone())),
                 .None => {
-                    if t.lang == "blood" { available.push(V_POOL.clone()) }
+                    if t.lang == "blood" { available.push(V_POOL.clone()); available.push(V_VIRTUAL.clone()) }
                     else if t.lang == "go" { available.push(V_GO.clone()) }
                     else if t.lang == "c" { available.push(V_C.clone()) }
                     else if t.lang == "rust" {

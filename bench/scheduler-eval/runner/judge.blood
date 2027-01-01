@@ -242,8 +242,7 @@ pub fn validate_timeout_line(row: Row, variant: str, fields: Vec<Kv>, proc_wall_
     if (kv_str(fields, "shards") ?? "") != row.arg { return .Some("shards mismatch") }
     if is_blood(variant) {
         let w = kv_u64(fields, "width") ?? 0
-        if variant == V_POOL && w != row.threads { return .Some("width=$w where pool needs ${row.threads}") }
-        if w == 0 { return .Some("width must be positive") }
+        if w != row.threads { return .Some("width=$w where the row needs ${row.threads}") }
     }
     let served = kv_u64(fields, "served") ?? return .Some("served is not a number")
     // Client sleeps 1 ms after the final burst before signaling completion, so served == target is legal.

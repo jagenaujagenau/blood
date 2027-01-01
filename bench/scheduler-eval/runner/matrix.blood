@@ -8,13 +8,14 @@ pub const OUTPUT_CAP: u64 = 1_048_576
 pub const W5_TARGET_SERVED: u64 = 2560
 
 pub const V_POOL: str = "blood-pool"
+pub const V_VIRTUAL: str = "blood-virtual"
 pub const V_GO: str = "go"
 pub const V_RAYON: str = "rust-rayon"
 pub const V_TOKIO: str = "rust-tokio"
 pub const V_RUST_STD: str = "rust-std"
 pub const V_C: str = "c"
 
-pub fn is_blood(variant: str) -> bool { variant == V_POOL }
+pub fn is_blood(variant: str) -> bool { variant == V_POOL || variant == V_VIRTUAL }
 pub fn is_rust(variant: str) -> bool { variant == V_RAYON || variant == V_TOKIO || variant == V_RUST_STD }
 pub fn is_pooled(workload: str) -> bool { workload == "w1" || workload == "w2" || workload == "w8" }
 pub fn is_sampled(workload: str) -> bool { workload != "w1" && workload != "w2" }
@@ -28,6 +29,7 @@ pub fn variant_lang(variant: str) -> str {
 
 pub fn runtime_name(variant: str) -> str {
     if variant == V_POOL { "pool" }
+    else if variant == V_VIRTUAL { "virtual" }
     else if variant == V_GO { "go" }
     else if variant == V_RAYON { "rayon" }
     else if variant == V_TOKIO { "tokio" }
@@ -134,8 +136,10 @@ priv fn push_unique_u64(mut xs: Vec<u64>, v: u64) {
 priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
 
-priv fn pooled_variants(rust_v: str) -> Vec<str> {
+/// `virtual` adds `blood-virtual`; `w1` and `w2` leave it out because `VirtualTasks` leaves compute to `PoolTasks`.
+priv fn pooled_variants(rust_v: str, virtual: bool) -> Vec<str> {
     let vs: Vec<str> = [V_POOL.clone()]
+    if virtual { vs.push(V_VIRTUAL.clone()) }
     vs.push(V_GO.clone())
     vs.push(rust_v.clone())
     vs.push(V_C.clone())
@@ -143,8 +147,8 @@ priv fn pooled_variants(rust_v: str) -> Vec<str> {
 }
 
 priv fn mixed_variants(rust_rt: bool) -> Vec<str> {
-    if rust_rt { [V_POOL, V_GO, V_TOKIO, V_RUST_STD, V_C] }
-    else { [V_POOL, V_GO, V_RUST_STD, V_C] }
+    if rust_rt { [V_POOL, V_VIRTUAL, V_GO, V_TOKIO, V_RUST_STD, V_C] }
+    else { [V_POOL, V_VIRTUAL, V_GO, V_RUST_STD, V_C] }
 }
 
 /// Builds every row sized to `size_cpus` (never rounding a fractional cgroup quota upward).
@@ -162,7 +166,7 @@ pub fn build_matrix(size_cpus: u64, rust_rt: bool) -> Vec<Row> {
         push_unique_u64(mut ts, cpus)
         ts.sort()
         for t in ts {
-            rows.push(Row { workload: "w1", label: "$shape T=$t", threads: t, arg: shape.clone(), variants: pooled_variants(rayon), live: 1024, tied: 0 })
+            rows.push(Row { workload: "w1", label: "$shape T=$t", threads: t, arg: shape.clone(), variants: pooled_variants(rayon, false), live: 1024, tied: 0 })
         }
     }
     let w2t: Vec<u64> = []
@@ -171,7 +175,7 @@ pub fn build_matrix(size_cpus: u64, rust_rt: bool) -> Vec<Row> {
     push_unique_u64(mut w2t, cpus)
     w2t.sort()
     for t in w2t {
-        rows.push(Row { workload: "w2", label: "T=$t", threads: t, arg: "", variants: pooled_variants(rayon), live: 196_417, tied: 0 })
+        rows.push(Row { workload: "w2", label: "T=$t", threads: t, arg: "", variants: pooled_variants(rayon, false), live: 196_417, tied: 0 })
     }
     rows.push(Row { workload: "w3", label: "T=$wide", threads: wide, arg: "", variants: mixed_variants(rust_rt), live: 256, tied: 0 })
     rows.push(Row { workload: "w4", label: "pingpong T=$narrow", threads: narrow, arg: "pingpong", variants: mixed_variants(rust_rt), live: 2, tied: 2 })
@@ -192,7 +196,7 @@ pub fn build_matrix(size_cpus: u64, rust_rt: bool) -> Vec<Row> {
         rows.push(Row { workload: "w7", label: "N=$t T=$t", threads: t, arg: "", variants: mixed_variants(rust_rt), live: t + 16, tied: 0 })
     }
     for t in w7t {
-        rows.push(Row { workload: "w8", label: "T=$t", threads: t, arg: "", variants: pooled_variants(tokio), live: 50_000, tied: 0 })
+        rows.push(Row { workload: "w8", label: "T=$t", threads: t, arg: "", variants: pooled_variants(tokio, true), live: 50_000, tied: 0 })
     }
     rows
 }
@@ -201,7 +205,7 @@ pub fn build_matrix(size_cpus: u64, rust_rt: bool) -> Vec<Row> {
 /// Tokio on `w3` uses `tokio::task::spawn_blocking` (a separate OS blocking pool defaulting to
 /// 512 threads, not capped by `worker_threads`), so it is classified `unrestricted` on `w3`.
 pub fn width_limited(variant: str, workload: str) -> bool {
-    variant == V_POOL || variant == V_GO || variant == V_RAYON
+    is_blood(variant) || variant == V_GO || variant == V_RAYON
         || (variant == V_TOKIO && workload != "w3")
         || ((variant == V_C || variant == V_RUST_STD) && is_pooled(workload))
 }
@@ -269,7 +273,7 @@ pub fn expected_fields(row: Row, variant: str) -> Vec<Kv> {
         Kv { key: "runtime", val: runtime_name(variant), is_text: true },
         Kv { key: "threads", val: "${row.threads}", is_text: false },
     ]
-    if variant == V_POOL { want.push(Kv { key: "width", val: "${row.threads}", is_text: false }) }
+    if is_blood(variant) { want.push(Kv { key: "width", val: "${row.threads}", is_text: false }) }
     if row.workload == "w1" {
         want.push(Kv { key: "tasks", val: "1024", is_text: false })
         want.push(Kv { key: "steps", val: "25141248", is_text: false })
