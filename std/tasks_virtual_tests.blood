@@ -439,3 +439,34 @@ test "VirtualTasks: jobs that four OS threads fork at once each run exactly once
     assert ran.load(std.sync.Ordering.Relaxed) == 4u64 * n
     assert sum.load(std.sync.Ordering.Relaxed) == 4u64 * (n * (n + 1u64) / 2u64)
 }
+
+/// Spins until `done` reaches `n`, for at most 20 s; whether it got there.
+priv fn vt_hog_until(done: std.sync.Atomic<u64>, n: u64) -> bool {
+    let until: u64 = std.rt.monotonic_ns() + 20_000_000_000u64
+    loop {
+        if done.load(std.sync.Ordering.Relaxed) == n { break true }
+        if std.rt.monotonic_ns() >= until { break false }
+    }
+}
+
+@timeout(ms: 60000)
+test "VirtualTasks: jobs forked one at a time behind a vthread that never parks start on other carriers" {
+    if vt_unsupported() { return }
+    let n: u64 = 300u64
+    let done = std.sync.Atomic.new<u64>(0u64)
+    provide { Tasks = std.tasks.VirtualTasks } {
+        if Tasks.width() >= 2u64 {
+            let all: bool = scope {
+                let hog = fork { vt_hog_until(done, n) }
+                // The gaps put a fork in every state of the idle carriers: looking, in the
+                // nap before their sleep, and asleep.
+                for i in 0..n {
+                    task_forget(fork { let _ = done.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+                    vt_burn((i % 7u64) * 40_000u64)
+                }
+                hog.join_ok()
+            }
+            assert all
+        }
+    }
+}
