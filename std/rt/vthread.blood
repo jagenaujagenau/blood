@@ -61,6 +61,8 @@ priv const VT_HEADER_BYTES: u64 = 16384u64;
 priv const VT_GUARD_BYTES: u64 = 16384u64;
 /// Stack reserved per vthread; pages are committed on first touch.
 pub const VT_STACK_BYTES: u64 = 262144u64;
+/// The part of the stack `makecontext` is told about ([[vt_new]]).
+priv const VT_MAKE_BYTES: u64 = 4096u64;
 
 /// `VT_STATE` values. `New` until placed; `Runnable` on its home queue; `Running` on its stack;
 /// `Parked` in the wait table; `Done` once its job reported.
@@ -147,8 +149,10 @@ pub fn vt_new(code: u64, env: u64, pay: u64, live: u64) -> u64 {
     let ctx = rec + VT_SELF_CTX
     let _ = provide { VtCtxSys } { VtCtxSys.get(ctx) }
     let (sp_off, size_off, link_off) = vt_uc_offsets()
-    rt_store_u64(ctx, sp_off, rec + VT_HEADER_BYTES + VT_GUARD_BYTES)
-    rt_store_u64(ctx, size_off, VT_STACK_BYTES - env_bytes)
+    // macOS `makecontext` zeroes the whole stack it is told about, which would touch every page.
+    // So it is told only about the top [[VT_MAKE_BYTES]]; the frames grow down past that.
+    rt_store_u64(ctx, sp_off, rec + bytes - env_bytes - VT_MAKE_BYTES)
+    rt_store_u64(ctx, size_off, VT_MAKE_BYTES)
     rt_store_u64(ctx, link_off, 0u64)
     if false { let _ = vt_entry(); () }
     let entry = std.ffi.CFn.raw(provide { VtEntrySys } { VtEntrySys.entry() })
