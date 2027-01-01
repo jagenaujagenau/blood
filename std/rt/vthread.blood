@@ -166,6 +166,9 @@ priv const VT_LONE_NS: u64 = 100_000u64;
 /// How many woken vthreads a carrier runs in a row before it starts a job that waits behind
 /// them ([[vt_next]]). Go looks at its global queue every 61st pick for the same reason.
 priv const VT_START_EVERY: u64 = 61u64;
+/// The longest wait for a timer that a carrier asks the host for in one piece ([[vt_idle]]): a
+/// quarter of it is less than a wake costs.
+priv const VT_TIMER_LAST_NS: u64 = 16_000u64;
 /// Most unstarted jobs one steal moves ([[vt_steal]]).
 priv const VT_STEAL_MAX: u64 = 32u64;
 /// Most finished records a carrier keeps. A kept record holds the pages its jobs touched: its
@@ -975,6 +978,11 @@ priv fn vt_fire_timers(g: u64, c: u64) -> u64 {
 /// long, takes the job unless that run has ended. A carrier that offers its jobs ([[vt_next]])
 /// sleeps until the offer ends.
 ///
+/// A wait for a timer (`wait_ns`) longer than [[VT_TIMER_LAST_NS]] asks the host for three
+/// quarters of it and comes back for the rest ([[vt_carrier_main]] measures again). The host ends
+/// a timed wait late by a share of its length (macOS: 15% to 26% measured, 237 us on 1 ms), so
+/// each step lands before the deadline and only the last, short one runs over: 15 us on 1 ms.
+///
 /// The first time round (`nap`) the sleep lasts [[VT_LONE_NS]] at most and the carrier counts in
 /// `VTG_WATCH` meanwhile; it comes back without `nap` and sleeps until woken. A fork that finds
 /// a carrier napping wakes no thief ([[vt_push_new]]): the napper looks again by itself, so a job
@@ -1018,7 +1026,7 @@ priv fn vt_idle(g: u64, c: u64, wait_ns: u64, nap: bool) -> bool {
         let lone: u64 = if offer_ns != 0u64 { 0u64 } else { vt_jobs_wait(g, c, true) };
         let run: u64 = if lone == 0u64 { 0u64 } else { std.rt.atomic_load_at<u64>(lone + C_BUSY, std.sync.Ordering.SeqCst) };
         let cap: u64 = if offer_ns != 0u64 { offer_ns } else if run != 0u64 || nap { VT_LONE_NS } else { 0u64 };
-        let for_ns: u64 = if cap != 0u64 && (wait_ns == 0u64 || wait_ns > cap) { cap } else { wait_ns };
+        let for_ns: u64 = if cap != 0u64 && (wait_ns == 0u64 || wait_ns > cap) { cap } else if wait_ns > VT_TIMER_LAST_NS { wait_ns - wait_ns / 4u64 } else { wait_ns };
         let since: u64 = if run != 0u64 { std.rt.monotonic_ns() } else { 0u64 };
         if for_ns == 0u64 { std.rt.park_u32_raw(c + C_IDLE, seq) } else { park_u32_timeout_raw(c + C_IDLE, seq, for_ns) }
         // Woken early, it watches again from the start on its next way to sleep.

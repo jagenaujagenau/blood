@@ -15,11 +15,11 @@ hands its runnable token to another 8 MiB-reserved OS thread, up to `Tasks.carri
 `bench/scheduler-eval` shows the cost: `w3` needs a thread per sleeping task, and `w5` times out:
 blocked shards hold every slot.
 
-Virtual threads fix the cost and leave the language alone, as Java 21 did with Loom.
+Virtual threads fix the cost and leave the language alone, as Java 21's Loom did.
 
 ## Usage
 
-Nothing changes in task code. A program picks the layer by name:
+Task code does not change. A program picks the layer by name:
 
 ```rust
 pub fn main() -> u8 {
@@ -114,7 +114,7 @@ one naps, and at most half as many carriers look for jobs as are awake.
    `STATE_ACTIVE_SCOPE`, and `TLS_STACK_LO`/`TLS_STACK_HI` preset to the vthread's own stack so
    a backtrace walks it. Per-thread `@budget` cells are not in the list.
 4. **A vthread that cannot switch safely pins its carrier.** The park falls through to the OS
-   futex, exactly as today. It pins when it is inside an `@export` frame it entered itself
+   futex. It pins when it is inside an `@export` frame it entered itself
    (`TLS_EXPORT_DEPTH` above its baseline, or a `Mutex` linked there in `TLS_HELD_MUTEX`), or has
    live arena memory (`STATE_ARENA_WM` above its baseline). `std.rt.vt_pinned_parks()` counts these parks.
 
@@ -126,13 +126,14 @@ one naps, and at most half as many carriers look for jobs as are awake.
 5. **Park and wake follow futex rules.** A park registers in a bucket of the wait table under the
    bucket lock, bumps the global waiter count (`SeqCst`), then re-reads the word and returns at
    once if it changed. A wake issues a `SeqCst` fence and reads the waiter count before it looks
-   at a bucket. A spurious return is allowed, as with a futex.
+   at a bucket. A spurious return is allowed.
    `wake_one` wakes a parked vthread if there is one, else an OS waiter. `wake_all` wakes both.
    An OS futex wait counts itself per table slot, so a wake with no OS waiter skips the system
    call. With two or more carriers a vthread spins briefly for a channel peer before it parks,
    unless its own carrier has work queued.
-   A timed park also sits on its carrier's timer list, and an idle carrier spins briefly, then
-   sleeps until the nearest deadline.
+   A timed park also sits on its carrier's timer list. An idle carrier spins briefly, then sleeps
+   three quarters of the way to the nearest deadline at a time: macOS ends a timed wait 15% to
+   26% late (1 ms sleep: 237 us before, 15 us now).
    A pinned park blocks every vthread homed on that carrier until it returns. Inside an `@export`
    frame or an arena block, a `recv` deadlocks if the sender is homed on the same carrier.
 6. **Blocking system calls pin the carrier.** File and socket calls keep their carrier, as under
@@ -163,7 +164,7 @@ thread. Nothing in the scope, box or cancel code changes.
 | Design | Why not now |
 |---|---|
 | Retrofit `PoolTasks` so every job runs on a vthread | The pool's token lending, helping joins and 12k lines of `std/rt/sync.blood` assume a job runs to completion on its thread. A separate layer measures the idea first; if it wins, it replaces the pool. |
-| Stackless continuations (`compiler/bir/suspends.blood`, `WAIT_BACKEND_CONT`) | The suspend inference exists; the lowering does not. It is compiler work on every backend and on the BIR VM. Stackful vthreads need none. |
+| Stackless continuations (`compiler/bir/suspends.blood`, `WAIT_BACKEND_CONT`) | The suspend inference exists; the lowering does not. It is compiler work on every backend and the BIR VM. |
 | A compiler intrinsic for the switch (inline asm, about 5 ns) | `std` must build with the pinned release compiler, so a new intrinsic waits a release. `_setjmp`/`_longjmp` save registers only; `swapcontext` also saved the signal mask, four system calls a switch on macOS. `shortcut: libc setjmp switch, replace with an intrinsic once a release carries one.` |
 | Per-vthread arena | Arena memory exists only inside `provide { std.mem.Arena }` blocks, so pinning there (rule 4) is rare. |
 
@@ -171,7 +172,7 @@ thread. Nothing in the scope, box or cancel code changes.
 
 1. Stack switch: `vt_new`, `vt_resume`, `vt_suspend`. Done; `std/rt/vthread_tests.blood`.
 2. Carriers, run queues, park, wake and sleep hooks, `vt_fork`, and the `VirtualTasks` layer.
-   Done; `std/tasks_virtual_tests.blood` and the arena pin test in `std/rt/vthread_tests.blood`.
+   Done; `std/tasks_virtual_tests.blood`, `std/rt/vthread_tests.blood`.
 3. A `blood-virtual` variant in `bench/scheduler-eval` for `w3`, `w4`, `w5` and `w8`, measured
    against `blood-pool` and Go.
 4. Linux (arm64 and x86-64 under Docker) layout check and tests.

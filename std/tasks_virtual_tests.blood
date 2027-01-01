@@ -470,3 +470,30 @@ test "VirtualTasks: jobs forked one at a time behind a vthread that never parks 
         }
     }
 }
+
+/// The median time by which `rounds` sleeps of `ns` on the calling thread ended late.
+priv fn vt_median_oversleep(ns: u64, rounds: u64) -> u64 needs { std.sys.Clock } {
+    let late: Vec<u64> = Vec.with_capacity(rounds)
+    for _ in 0..rounds {
+        let at: u64 = std.rt.monotonic_ns()
+        std.sys.Clock.sleep(std.time.nanos(ns))
+        late.push(std.rt.monotonic_ns() - at - ns)
+    }
+    late.sort()
+    late[rounds / 2u64]
+}
+
+@timeout(ms: 30000)
+test "VirtualTasks: a sleep on a vthread ends within a tenth of its length after its deadline" {
+    if vt_unsupported() { return }
+    let ns: u64 = 4_000_000u64
+    provide { std.sys.Clock.Live, Tasks = std.tasks.VirtualTasks } {
+        // The median of 15: a loaded host may delay a wake or two, but a carrier that asks the
+        // host for the whole sleep at once is late every time (macOS: by 15% or more).
+        let late: u64 = scope {
+            let job = fork { vt_median_oversleep(ns, 15u64) }
+            job.join_ok()
+        }
+        assert late < ns / 10u64
+    }
+}
