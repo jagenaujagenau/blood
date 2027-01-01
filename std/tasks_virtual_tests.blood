@@ -107,6 +107,37 @@ test "VirtualTasks: a scope cancel wakes a vthread parked in recv" {
     }
 }
 
+/// Four tasks park in `recv` on one scope's hub (two in its slots, two on its list) while the
+/// scope is cancelled after a delay that changes each round. A lost wake hangs the round.
+priv fn cancel_race_rounds(ch: std.sync.Channel<u64>, rounds: u64) -> u64 needs { Tasks } {
+    let ended: u64 = 0u64
+    for round in 0..rounds {
+        ended = ended + scope {
+            let tok = scope_token()
+            let jobs: Vec<Task<u64, NoError>> = Vec.with_capacity(4u64)
+            for _ in 0..4u64 {
+                let job: Task<u64, NoError> = fork { vt_recv_or(ch, 1u64) }
+                jobs.push_linear(move job)
+            }
+            for _ in 0..(round % 256u64) { std.rt.spin_loop_hint() }
+            tok.cancel()
+            let sum: u64 = 0u64
+            for job in move jobs { sum = sum + job.join_ok() }
+            sum
+        }
+    }
+    ended
+}
+
+@timeout(ms: 120000)
+test "a scope cancel that races four parks in recv ends every one, on vthreads and on OS threads" {
+    if vt_unsupported() { return }
+    let ch = std.sync.Channel.new<u64>(1u64)
+    defer std.sync.Channel.release<u64>(move ch)
+    assert provide { Tasks = std.tasks.VirtualTasks } { cancel_race_rounds(ch, 2000u64) } == 8000u64
+    assert provide { Tasks = std.rt.OffPoolTasks } { cancel_race_rounds(ch, 2000u64) } == 8000u64
+}
+
 @timeout(ms: 30000)
 test "VirtualTasks: a Mutex held across a park stays owned by its vthread" {
     if vt_unsupported() { return }
