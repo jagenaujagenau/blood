@@ -124,8 +124,8 @@ and warm pages. Past 64, a finished record is unmapped.
    once if it changed. A wake issues a `SeqCst` fence and reads the waiter count before it looks
    at a bucket. A spurious return is allowed, as with a futex.
    `wake_one` wakes a parked vthread if there is one, else an OS waiter. `wake_all` wakes both.
-   Every OS futex wait first counts itself on its wait-table slot, so a wake that finds no OS
-   waiter there makes no system call.
+   An OS futex wait counts itself per table slot, so a wake with no OS waiter skips the system
+   call. With two or more carriers a vthread spins briefly for a channel peer before it parks.
    A timed park also sits on its carrier's timer list, and an idle carrier spins briefly, then
    sleeps until the nearest deadline.
    A pinned park blocks every vthread homed on that carrier until it returns. Inside an `@export`

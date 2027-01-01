@@ -285,6 +285,15 @@ priv fn vt_switch_out(rec: u64) {
 @inline
 pub fn vt_current() -> u64 { rt_load_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR) }
 
+/// How many carriers run vthreads, when the caller is one; `0` on any other thread (one
+/// thread-local load decides). A vthread that spins for a peer gains only if this is above `1`.
+@inline
+pub fn vt_carriers_here() -> u64 {
+    if task_tls_read(TLS_VT_CUR) == 0u64 { return 0u64 }
+    let g: u64 = vt_page_loaded();
+    if g == 0u64 { 0u64 } else { rt_load_u64(g, VTG_CARRIERS) }
+}
+
 /// Unmaps a finished vthread's record and stack.
 pub fn vt_free(rec: u64) {
     if rec == 0u64 { return }

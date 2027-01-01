@@ -812,11 +812,16 @@ priv fn chan_spin_until_changed(seq_a: u64, seq: u32) -> bool {
 /// Whether bounded user-space spinning is profitable (native execution only, skipping single-core,
 /// oversubscribed (`pool_p_held_relaxed > eff`), or Clotmon-suppressed (`POOL_SPIN_SUPPRESS_OFF != 0`)
 /// pools and WASM; does not call `pool_page` or any syscall so VM fiber purity is preserved).
+/// On a vthread the pool's tokens say nothing, so the carrier count decides: without this a
+/// vthread never spun, parked on every empty or full ring, and retried a lost ring CAS with no
+/// backoff (w4 mpmc at 8 carriers: 16.2 ms, 3.8 ms with it).
 /// Treats uninitialized `ROOT_POOL_CPUS == 0` conservatively as unknown (no spin) unless a running
 /// pool page reports effective target `> 1` (mirroring `pool_target_on`).
 @inline
 priv fn chan_can_spin() -> bool {
     if std.perf.steps() != 0 || std.os.target_os() == 3 { return false }
+    let carriers = std.rt.vt_carriers_here();
+    if carriers != 0 { return carriers > 1 }
     let cpus = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_CPUS), Ordering.Relaxed);
     if cpus == 1 { return false }
     let page = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), Ordering.Relaxed);

@@ -125,6 +125,15 @@ test "VirtualTasks: a Mutex held across a park stays owned by its vthread" {
     assert std.sync.Mutex.into_inner<u64>(move m) == more_than_carriers
 }
 
+test "VirtualTasks: vt_carriers_here is the carrier count on a vthread and 0 off one" {
+    if vt_unsupported() { return }
+    assert std.rt.vt_carriers_here() == 0u64
+    provide { Tasks = std.tasks.VirtualTasks } {
+        let on: u64 = scope { (fork { std.rt.vt_carriers_here() }).join_ok() }
+        assert on == Tasks.width() && on != 0u64
+    }
+}
+
 priv fn vt_word_addr(word: std.sync.Atomic<u32>) -> u64 { std.rt.atomic_addr(word) }
 
 /// Waits in the OS futex, on the carrier, until `word` leaves `0`.
