@@ -354,12 +354,14 @@ priv fn vt_page_loaded() -> u64 {
     std.rt.atomic_load_at<u64>(root_at(ROOT_VT_PAGE), std.sync.Ordering.Acquire)
 }
 
-/// Maps and publishes the runtime page once (CAS on [[ROOT_VT_PAGE]], as [[pool_page]] does);
-/// `0` when the host refuses the mapping. Carriers start on first placement ([[vt_carrier_up]]).
+/// Maps and publishes the runtime page once (CAS on [[ROOT_VT_PAGE]], as [[pool_page]] does), after
+/// the pool page that vthread joins and scope exits wait through; `0` when the host refuses either.
+/// Carriers start on first placement ([[vt_carrier_up]]).
 @overflow(wrap)
 priv fn vt_page_ensure() -> u64 {
     let have: u64 = vt_page_loaded();
     if have != 0u64 { return have }
+    if pool_page() == 0u64 { return 0u64 }
     let got: u64 = provide { RtSys } { RtSys.mmap(0u64, VT_PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64) };
     if got == 0u64 || got == MAP_FAILED { return 0u64 }
     let limit: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), std.sync.Ordering.Acquire);
@@ -386,11 +388,8 @@ pub fn vt_pinned_parks() -> u64 {
     if g == 0u64 { 0u64 } else { std.rt.atomic_load_at<u64>(g + VTG_PINNED, std.sync.Ordering.Relaxed) }
 }
 
-/// Vthreads parked in the wait table right now, across the process.
-pub fn vt_parked_waiters() -> u64 {
-    let g: u64 = vt_page_loaded();
-    if g == 0u64 { 0u64 } else { std.rt.atomic_load_at<u64>(g + VTG_WAITERS, std.sync.Ordering.SeqCst) }
-}
+/// Whether vthread `rec` is parked in the wait table now.
+pub fn vt_is_parked(rec: u64) -> bool { std.rt.atomic_load_at<u64>(rec + VT_STATE, std.sync.Ordering.SeqCst) == VT_PARKED }
 
 @inline
 @overflow(wrap)
@@ -586,7 +585,7 @@ priv fn vt_carrier_up(c: u64) -> bool {
 @overflow(trap)
 pub fn vt_fork(live: u64, code: u64, env: u64, pay: u64) -> bool {
     if std.os.target() is .Windows | .Wasm { return false }
-    let g: u64 = if pool_page() == 0u64 { 0u64 } else { vt_page_ensure() };
+    let g: u64 = vt_page_ensure();
     if g == 0u64 { return false }
     let n: u64 = rt_load_u64(g, VTG_CARRIERS);
     let start: u64 = std.rt.atomic_fetch_add_at<u64>(g + VTG_NEXT, 1u64, std.sync.Ordering.Relaxed);

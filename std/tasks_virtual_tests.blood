@@ -73,7 +73,7 @@ test "VirtualTasks: join from the main thread and from a vthread, with a nested 
             let plain = fork { 7u64 }
             outer.join_ok() + plain.join_ok()
         }
-        assert total == 40u64
+        assert total == (10u64 + 1u64) + (20u64 + 1u64) + 1u64 + 7u64
     }
 }
 
@@ -85,8 +85,16 @@ test "VirtualTasks: a scope cancel wakes a vthread parked in recv" {
     provide { Tasks = std.tasks.VirtualTasks } {
         let got: u64 = scope {
             let tok = scope_token()
-            let t = fork { vt_recv_or(ch, 99u64) + vt_on_vthread() }
-            while std.rt.vt_parked_waiters() == 0u64 { std.rt.spin_loop_hint() }
+            let child = std.sync.Atomic.new<u64>(0u64)
+            let t = fork {
+                child.store(std.rt.vt_current(), std.sync.Ordering.Release)
+                vt_recv_or(ch, 99u64) + vt_on_vthread()
+            }
+            loop {
+                let rec = child.load(std.sync.Ordering.Acquire)
+                if rec != 0u64 && std.rt.vt_is_parked(rec) { break }
+                std.rt.spin_loop_hint()
+            }
             tok.cancel()
             t.join_ok()
         }
@@ -97,12 +105,12 @@ test "VirtualTasks: a scope cancel wakes a vthread parked in recv" {
 @timeout(ms: 30000)
 test "VirtualTasks: a Mutex held across a park stays owned by its vthread" {
     if vt_unsupported() { return }
-    let n: u64 = 4u64 * std.rt.VT_MAX_CARRIERS
+    let more_than_carriers: u64 = 4u64 * std.rt.VT_MAX_CARRIERS
     let m = std.sync.Mutex.new<u64>(0u64)
     let virt = std.sync.Atomic.new<u64>(0u64)
     provide { std.sys.Clock.Live, Tasks = std.tasks.VirtualTasks } {
         scope {
-            for _ in 0..n {
+            for _ in 0..more_than_carriers {
                 task_forget(fork {
                     m.with { mut v =>
                         std.sys.Clock.sleep(std.time.nanos(200_000u64))
@@ -112,9 +120,9 @@ test "VirtualTasks: a Mutex held across a park stays owned by its vthread" {
                 })
             }
         }
-        assert m.with { v => v } == n && virt.load(std.sync.Ordering.Relaxed) == n
+        assert m.with { v => v } == more_than_carriers && virt.load(std.sync.Ordering.Relaxed) == more_than_carriers
     }
-    assert std.sync.Mutex.into_inner<u64>(move m) == n
+    assert std.sync.Mutex.into_inner<u64>(move m) == more_than_carriers
 }
 
 priv fn vt_trap_body() {
