@@ -109,7 +109,7 @@ one naps, and at most half as many carriers look for jobs as are awake.
    wake that races the switch cannot run the vthread on two stacks. A park switches straight to
    the next runnable sibling when the carrier would pick it anyway (no job, queued wake or timer
    waits there): 203 to 130 ns a `w4` pingpong round trip.
-3. **A switch saves the task's TLS words and restores the carrier's.** The list (`vt_tls_exchange`) is
+3. **A switch saves the task's TLS words and restores the carrier's.** The list (`vt_tls_switch`) is
    what the blocking worker sets around `JobSys.run` (`std/rt/blocking.blood`), plus
    `STATE_ACTIVE_SCOPE`, and `TLS_STACK_LO`/`TLS_STACK_HI` preset to the vthread's own stack so
    a backtrace walks it. Per-thread `@budget` cells are not in the list.
