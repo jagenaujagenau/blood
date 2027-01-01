@@ -965,7 +965,9 @@ priv fn vt_fire_timers(g: u64, c: u64) -> u64 {
 /// woken). The waits are raw futex calls: a carrier is not a vthread. It first watches the word
 /// and the other carriers' unstarted jobs ([[vt_steal]]) for [[SPIN_SCANS]] pauses, as an idle
 /// pool worker does and under the same `POOL_SPIN_SUPPRESS_OFF` gate: a wake that lands
-/// meanwhile costs the waker no system call. It counts in `VTG_SPIN` while it looks. Before it
+/// meanwhile costs the waker no system call. It counts in `VTG_SPIN` while it looks, and looks at
+/// the other carriers only if fewer than half as many already do as are not asleep (Go's rule
+/// for spinning threads); otherwise it watches its own words only. Before it
 /// sleeps it leaves `VTG_SPIN`, marks itself `C_SLEEPING`, and looks once more
 /// ([[vt_wake_thief]] has the order). If it is the last to stop looking and found work while
 /// jobs wait elsewhere, it sends another carrier to look. If that last look finds one job
@@ -980,12 +982,16 @@ priv fn vt_fire_timers(g: u64, c: u64) -> u64 {
 @overflow(wrap)
 priv fn vt_idle(g: u64, c: u64, wait_ns: u64, nap: bool) -> bool {
     let seq: u32 = std.rt.atomic_load_at<u32>(c + C_IDLE, std.sync.Ordering.SeqCst);
-    let _ = std.rt.atomic_fetch_add_at<u64>(g + VTG_SPIN, 1u64, std.sync.Ordering.SeqCst);
+    // As in Go: it looks at the other carriers only while fewer than half as many look as do
+    // not sleep, so the carriers a thin stream of jobs cannot feed stay off the busy ones' lines.
+    let thief: bool = 2u64 * std.rt.atomic_load_at<u64>(g + VTG_SPIN, std.sync.Ordering.SeqCst)
+        < sub_sat_u64(std.rt.atomic_load_at<u64>(g + VTG_UP, std.sync.Ordering.SeqCst), std.rt.atomic_load_at<u64>(g + VTG_PARKED, std.sync.Ordering.SeqCst));
+    if thief { let _ = std.rt.atomic_fetch_add_at<u64>(g + VTG_SPIN, 1u64, std.sync.Ordering.SeqCst); () }
     let found: bool = false;
     if pool_ld(rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64) + POOL_SPIN_SUPPRESS_OFF) == 0u64 {
         for spins: u64 in 0u64..SPIN_SCANS {
             if std.rt.atomic_load_at<u32>(c + C_IDLE, std.sync.Ordering.SeqCst) != seq
-                || std.rt.atomic_load_at<u64>(c + C_INBOX, std.sync.Ordering.SeqCst) != 0u64 || vt_steal(g, c, 0u64, 0u64)
+                || std.rt.atomic_load_at<u64>(c + C_INBOX, std.sync.Ordering.SeqCst) != 0u64 || (thief && vt_steal(g, c, 0u64, 0u64))
             {
                 found = true;
                 break
@@ -993,7 +999,7 @@ priv fn vt_idle(g: u64, c: u64, wait_ns: u64, nap: bool) -> bool {
             pool_spin_pause(spins)
         }
     }
-    let alone: bool = std.rt.atomic_fetch_sub_at<u64>(g + VTG_SPIN, 1u64, std.sync.Ordering.SeqCst) == 1u64;
+    let alone: bool = thief && std.rt.atomic_fetch_sub_at<u64>(g + VTG_SPIN, 1u64, std.sync.Ordering.SeqCst) == 1u64;
     if found {
         if alone && vt_jobs_wait(g, c, false) != 0u64 { vt_wake_thief(g, 1u64, false) }
         return false
