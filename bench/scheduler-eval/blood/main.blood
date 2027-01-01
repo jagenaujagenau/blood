@@ -1,5 +1,5 @@
 /// `scheduler-eval WORKLOAD LAYER THREADS [ARG]`: runs one workload once under `pool`
-/// (`std.tasks.PoolTasks`) and prints one `RESULT` line.
+/// (`std.tasks.PoolTasks`) or `virtual` (`std.tasks.VirtualTasks`) and prints one `RESULT` line.
 namespace bench.sched;
 
 pub fn emit(line: str) needs { std.sys.Stdio } {
@@ -37,10 +37,10 @@ fn run_checked(workload: str, layer: str, threads: u64, arg: str) -> u8 needs { 
     // and so any width shrink applied during lazy creation is reported accurately.
     let tail = run(workload, head, threads, arg) ?? return 2
     let width = std.tasks.Tasks.width()
-    // The pool's width comes from BLOOD_THREADS; a mismatch would mislabel every row (except w10,
+    // Both layers take their width from BLOOD_THREADS; a mismatch would mislabel every row (except w10,
     // which deliberately runs under a tight CPUQuota / TasksMax where active pacing shrinks width).
-    if layer == "pool" && workload != "w10" && width != threads {
-        std.sys.Stdio.eprintln("scheduler-eval: pool width $width, wanted $threads (set BLOOD_THREADS=$threads)")
+    if workload != "w10" && width != threads {
+        std.sys.Stdio.eprintln("scheduler-eval: $layer width $width, wanted $threads (set BLOOD_THREADS=$threads)")
         return 2
     }
     emit("$head width=$width $tail")
@@ -53,12 +53,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.P
     let threads = (std.sys.Env.arg(2) ?? "").parse_u64() ?? 0
     let arg = std.sys.Env.arg(3) ?? ""
     if threads == 0 {
-        std.sys.Stdio.eprintln("usage: scheduler-eval w1..w16 pool THREADS [ARG]")
+        std.sys.Stdio.eprintln("usage: scheduler-eval w1..w16 pool|virtual THREADS [ARG]")
         return 2
     }
     provide { CpuClock } {
         if layer == "pool" {
             provide { std.tasks.PoolTasks } { run_checked(workload, layer, threads, arg) }
+        } else if layer == "virtual" {
+            provide { std.tasks.VirtualTasks } { run_checked(workload, layer, threads, arg) }
         } else {
             2
         }

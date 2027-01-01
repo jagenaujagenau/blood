@@ -139,9 +139,14 @@ pub fn Mutex.is_poisoned<T: ?Discard + std.Portable>(m: Mutex<T>) -> bool {
 /// Non-zero unique per-OS-thread ID from `current_tid` (the VM answers the running fiber's id).
 @inline priv fn mutex_os_tid() -> u64 = @intrinsic("current_tid");
 
-/// Owner ID for suspendable locks; returns [[mutex_os_tid]] today and will return the tagged
-/// continuation `TLS_TASK_ID` once cooperative parking is wired.
-@inline priv fn mutex_self_tid() -> u64 { mutex_os_tid() }
+/// Owner ID for suspendable locks: the running vthread's record (`std.rt.TLS_VT_CUR`, an mmap
+/// address no OS thread id equals), else [[mutex_os_tid]]. A vthread that parks holding a `Mutex`
+/// still owns it, and a sibling on the same carrier waits for it instead of trapping as a
+/// same-thread deadlock.
+@inline priv fn mutex_self_tid() -> u64 {
+    let vt = std.rt.tls_get(std.rt.TLS_VT_CUR)
+    if vt != 0u64 { vt } else { mutex_os_tid() }
+}
 
 @inline
 priv fn mutex_same_thread(owner: u64, self_tid: u64) -> bool {
@@ -250,6 +255,23 @@ pub fn std.rt.mutex_lock_no_hint_at(state_a: u64, owner_a: u64) {
     if ld_ts != 0u64 { std.rt.lockdep_after_acquire(ld_ts, state_a, std.dbg_site()) }
 }
 
+/// Parks a contender on a held lock. A runtime lock (not `suspendable`) parks the OS thread even
+/// on a vthread: its owner word is the OS thread, which a parked vthread's carrier siblings share.
+@inline
+priv fn mutex_park(state_a: u64, suspendable: bool) {
+    if suspendable { std.rt.park_u32(state_a, MUTEX_LOCKED_CONTENDED) } else { std.rt.park_u32_raw(state_a, MUTEX_LOCKED_CONTENDED) }
+}
+
+/// [[mutex_park]] bounded by `timeout_ns`. A runtime lock hides the running vthread for the wait,
+/// so the timed park blocks the OS thread, as [[mutex_park]] does with the raw futex.
+@inline
+priv fn mutex_park_timeout(state_a: u64, suspendable: bool, timeout_ns: u64) {
+    let vt = if suspendable { 0u64 } else { std.rt.tls_get(std.rt.TLS_VT_CUR) }
+    if vt != 0u64 { std.rt.tls_set(std.rt.TLS_VT_CUR, 0u64) }
+    std.rt.park_u32_timeout(state_a, MUTEX_LOCKED_CONTENDED, timeout_ns)
+    if vt != 0u64 { std.rt.tls_set(std.rt.TLS_VT_CUR, vt) }
+}
+
 @cold
 priv fn mutex_lock_slow_inner(state_a: u64, owner_a: u64, initial: u32, hint: bool, suspendable: bool) {
     let tid = if suspendable { mutex_self_tid() } else { mutex_os_tid() };
@@ -291,16 +313,16 @@ priv fn mutex_lock_slow_inner(state_a: u64, owner_a: u64, initial: u32, hint: bo
             // only the rescue thread, so the next slice's handoff must make it instead.
             let retry_ns = std.rt.pool_host_wait_slice_ns();
             if retry_ns == 0 {
-                std.rt.park_u32(state_a, MUTEX_LOCKED_CONTENDED);
+                mutex_park(state_a, suspendable);
             } else {
-                std.rt.park_u32_timeout(state_a, MUTEX_LOCKED_CONTENDED, retry_ns);
+                mutex_park_timeout(state_a, suspendable, retry_ns);
                 if std.rt.atomic_load_at<u32>(state_a, Ordering.Acquire) == MUTEX_LOCKED_CONTENDED {
                     std.rt.pool_block_hint();
                 }
             }
             std.rt.exit_blocking(tok);
         } else {
-            std.rt.park_u32(state_a, MUTEX_LOCKED_CONTENDED);
+            mutex_park(state_a, suspendable);
         }
         cur = std.rt.atomic_load_at<u32>(state_a, Ordering.Relaxed);
         continue

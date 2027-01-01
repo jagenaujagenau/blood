@@ -1,0 +1,1435 @@
+/// Virtual threads: tasks on small mmap'd stacks that a few carrier OS threads switch between.
+///
+/// A vthread record is one mmap'd block: its job words, the carrier's and its own saved
+/// registers, its start context, then its stack above a guard page. libc `makecontext` starts a
+/// vthread and `_setjmp`/`_longjmp` switch it after that ([[vt_switch_out]]). A fork waits as a
+/// job node on a carrier until some carrier starts it in a record of its own ([[vt_next]]), and
+/// a finished record waits on its carrier for the next job started there ([[vt_recycle]]). The
+/// process-wide page ([[ROOT_VT_PAGE]]) holds the carriers and the futex wait table that
+/// `std.rt.park_u32`, `std.rt.wake_one_u32` and `std.rt.wake_all_u32` consult. The rules are in
+/// `docs/virtual-threads.md`.
+namespace std.rt;
+
+/// Word 60 of [[RtTls]]: the record of the vthread running on this carrier, else `0`.
+pub const TLS_VT_CUR: u64 = 480u64;
+/// Words 61..63 of [[RtTls]]: a request to the vthread runtime and its arguments, passed across
+/// [[enter_blocking]] ([[vt_call]]). `TLS_VT_REQ` holds the op in its high half and a `u32`
+/// argument in its low half. `TLS_VT_ARG0` carries the answer back.
+priv const TLS_VT_REQ: u64 = 488u64;
+priv const TLS_VT_ARG0: u64 = 496u64;
+priv const TLS_VT_ARG1: u64 = 504u64;
+priv const VT_REQ_PARK: u64 = 1u64;
+priv const VT_REQ_WAKE: u64 = 2u64;
+priv const VT_REQ_SLEEP: u64 = 3u64;
+
+/// Vthread record header, one block of words at the start of the mapping:
+/// - `VT_CODE`, `VT_ENV`, `VT_LIVE`: the job, its env copy (above the stack, `0` for none) and
+///   its scope's live word (`0` for a bare switch test). Set again for each job the record runs.
+/// - `VT_BYTES_OFF`: the mapping's size.
+/// - `VT_STATE`: the one state word ([[VT_NEW]]..[[VT_DONE]]), moved only by store on the home
+///   carrier's thread or by CAS from [[VT_PARKED]].
+/// - `VT_HOME`: the carrier that runs it, set when that carrier starts its job ([[vt_next]]).
+/// - `VT_QNEXT`: run-queue link (carrier lock), also the chain a waker collects and the link
+///   between a carrier's finished records.
+/// - `VT_WNEXT`, `VT_WPREV`, `VT_WADDR`: wait-table links and the futex address (bucket lock).
+/// - `VT_DEADLINE`, `VT_TNEXT`, `VT_TPREV`: timed park, on the home carrier's timer list (touched
+///   only on that carrier's thread).
+/// - `VT_BASE_EXPORT`, `VT_BASE_ARENA`: `TLS_EXPORT_DEPTH` and `STATE_ARENA_WM` when the job
+///   began; above either, a park pins.
+/// - `VT_SLEEP`: the `u32` nobody wakes that [[vt_sleep]] parks on.
+/// - `VT_SAVED`: the vthread's [[VT_SAVED_WORDS]] task words while it does not run ([[vt_tls_switch]]).
+/// - `VT_ENV_CAP`: bytes kept above the stack for env copies, fixed when the record is mapped.
+/// - `VT_STARTED`: `0` until the first [[vt_resume]] enters the start context.
+/// - `VT_CJB`: the carrier registers it switches back to, its own `VT_CARRIER_JB` or those of the
+///   vthread that handed it the thread ([[vt_switch_to]]).
+/// - `VT_CSAVED`: the carrier's task words while it runs this vthread or one that got the thread
+///   from it by handoff ([[vt_run]]).
+/// - `VT_SW`: the process's switch routine ([[vt_switch_code]]), `0` for `_setjmp`/`_longjmp`.
+priv const VT_CODE: u64 = 0u64;
+priv const VT_ENV: u64 = 8u64;
+priv const VT_LIVE: u64 = 16u64;
+priv const VT_BYTES_OFF: u64 = 24u64;
+priv const VT_STATE: u64 = 32u64;
+priv const VT_HOME: u64 = 40u64;
+priv const VT_QNEXT: u64 = 48u64;
+priv const VT_WNEXT: u64 = 56u64;
+priv const VT_WPREV: u64 = 64u64;
+priv const VT_WADDR: u64 = 72u64;
+priv const VT_DEADLINE: u64 = 80u64;
+priv const VT_TNEXT: u64 = 88u64;
+priv const VT_TPREV: u64 = 96u64;
+priv const VT_BASE_EXPORT: u64 = 104u64;
+priv const VT_BASE_ARENA: u64 = 112u64;
+priv const VT_SLEEP: u64 = 120u64;
+priv const VT_SAVED: u64 = 128u64;
+priv const VT_SAVED_WORDS: u64 = 14u64;
+priv const VT_ENV_CAP: u64 = 240u64;
+priv const VT_STARTED: u64 = 248u64;
+priv const VT_CJB: u64 = 256u64;
+priv const VT_CSAVED: u64 = 264u64;
+priv const VT_SW: u64 = 376u64;
+/// Saved registers, the carrier's while the vthread runs and the vthread's while it does not.
+/// 512 bytes each covers the largest `jmp_buf` (312 bytes on Linux arm64).
+priv const VT_CARRIER_JB: u64 = 1024u64;
+priv const VT_SELF_JB: u64 = 1536u64;
+/// The context `makecontext` builds to start the vthread. 6 KiB covers the largest `ucontext_t`
+/// (4,560 bytes on Linux arm64).
+priv const VT_SELF_CTX: u64 = 7168u64;
+/// Guard page, then the stack, start here.
+priv const VT_HEADER_BYTES: u64 = 16384u64;
+priv const VT_GUARD_BYTES: u64 = 16384u64;
+/// Stack reserved per vthread; pages are committed on first touch.
+pub const VT_STACK_BYTES: u64 = 262144u64;
+/// The part of the stack `makecontext` is told about ([[vt_new]]).
+priv const VT_MAKE_BYTES: u64 = 4096u64;
+
+/// `VT_STATE` values. `New` until first resumed; `Runnable` on its home queue; `Running` on its stack;
+/// `Parked` in the wait table; `Done` once its job reported, until the record gets its next job.
+priv const VT_NEW: u64 = 0u64;
+priv const VT_RUNNABLE: u64 = 1u64;
+priv const VT_RUNNING: u64 = 2u64;
+priv const VT_PARKED: u64 = 3u64;
+priv const VT_DONE: u64 = 4u64;
+
+/// The process-wide page at [[ROOT_VT_PAGE]]:
+/// - `VTG_WAITERS`: vthreads linked in the wait table (`SeqCst`), on its own line.
+/// - `VTG_SPARE`: the stack of job nodes kept for the next forks, as in `C_INBOX` (newest node,
+///   count in the high 16 bits), and `VTG_SPARE_LOCK`, which the one thread popping it holds
+///   ([[vt_node_keep]], [[vt_node_take]]). On a line of their own.
+/// - `VTG_CARRIERS`: carrier count, fixed at mapping.
+/// - `VTG_PINNED`: parks that fell through to the OS futex ([[vt_pinned_parks]]).
+/// - `VTG_HOOK`: code address of [[vt_hook_run]], written before the page is published.
+/// - `VTG_SPIN`: carriers looking for work before they sleep. `VTG_PARKED`: carriers asleep or
+///   about to be. `VTG_UP`: carriers started. All `SeqCst` ([[vt_wake_thief]]).
+/// - `VTG_SWITCH`: the mapped switch routine, written before the page is published ([[vt_switch_code]]).
+/// - `VTG_WATCH`: carriers in the timed nap before their sleep ([[vt_idle]]), which look again
+///   within [[VT_LONE_NS]] unwoken (`SeqCst`). On its own line, which only a carrier that naps
+///   writes: a forking thread reads it on every push ([[vt_push_new]]).
+/// - `VTG_CARRIER0`: [[VT_MAX_CARRIERS]] carriers of `VT_CARRIER_BYTES`.
+/// - `VTG_BUCKET0`: [[VT_BUCKETS]] wait-table buckets of `VT_BUCKET_BYTES`.
+/// - `VTG_OSW0`: [[VT_BUCKETS]] `u32` counts of OS threads in a futex wait on an address hashing
+///   there ([[vt_os_park_enter]]), apart from the bucket locks so a wake reads an idle line.
+priv const VT_PAGE_BYTES: u64 = 65536u64;
+priv const VTG_WAITERS: u64 = 0u64;
+priv const VTG_SPARE_LOCK: u64 = 64u64;
+priv const VTG_SPARE: u64 = 72u64;
+priv const VTG_CARRIERS: u64 = 136u64;
+priv const VTG_PINNED: u64 = 144u64;
+priv const VTG_HOOK: u64 = 152u64;
+priv const VTG_SPIN: u64 = 160u64;
+priv const VTG_PARKED: u64 = 168u64;
+priv const VTG_UP: u64 = 176u64;
+priv const VTG_SWITCH: u64 = 184u64;
+priv const VTG_WATCH: u64 = 192u64;
+priv const VTG_CARRIER0: u64 = 256u64;
+priv const VTG_BUCKET0: u64 = 16640u64;
+priv const VTG_OSW0: u64 = 49408u64;
+pub const VT_MAX_CARRIERS: u64 = 64u64;
+priv const VT_BUCKETS: u64 = 1024u64;
+
+/// A carrier: its queue lock and owner, the `u32` it idles on, the FIFO of runnable started
+/// vthreads, whether it is about to park (`C_SLEEPING`: `1`, or `2` once a thief wake is on its
+/// way), its start latch (`0` none, `1` starting, `2` running), its timer list with the earliest
+/// deadline it may hold (`0` for none), and its stack of finished records with their count (its
+/// own thread only). Then the FIFO of unstarted job nodes with its count (queue lock; the count
+/// is also read without it, [[vt_waiting]]), the number of the run it is in (`C_BUSY`: `0` between runs, set
+/// under the queue lock from the `C_RUNS` counter), how many woken vthreads it picked in a row
+/// while an unstarted job waited (`C_TURN`), whether its unstarted jobs are a burst it leaves to
+/// empty carriers (`C_HOLD`: `0` no, `1` yes, else the monotonic time the offer ends; queue lock), how many vthreads
+/// it started that have not finished (`C_LIVE`, its own thread only), how many parks there
+/// switched straight to the next vthread (`C_HANDOFFS`, written on its own thread only), and the
+/// FIFO of vthreads that a vthread running on it made runnable (`C_LOCAL_HEAD`, `C_LOCAL_TAIL`:
+/// its own thread only, so no lock; [[vt_next]] moves them behind `C_HEAD`'s). Then the job nodes it
+/// started jobs from and has not handed back yet (`C_SPARE`, `C_SPARE_TAIL`, `C_SPARE_N`: its own
+/// thread only, [[vt_node_keep]]). Last, on a line of their
+/// own that the carrier rarely writes, the words a forking thread uses: the inbox of jobs just
+/// forked (`C_INBOX`: the newest node, linked to older ones, with their count in the high 16
+/// bits; [[vt_push_new]], [[vt_inbox_take]]), `C_SLEEPING` and `C_STARTED`.
+priv const VT_CARRIER_BYTES: u64 = 256u64;
+priv const C_LOCK: u64 = 0u64;
+priv const C_IDLE: u64 = 4u64;
+priv const C_OWNER: u64 = 8u64;
+priv const C_HEAD: u64 = 16u64;
+priv const C_TAIL: u64 = 24u64;
+priv const C_TIMERS: u64 = 40u64;
+priv const C_TIMER_MIN: u64 = 48u64;
+priv const C_FREE: u64 = 56u64;
+priv const C_FREE_N: u64 = 64u64;
+priv const C_NEW_HEAD: u64 = 72u64;
+priv const C_NEW_TAIL: u64 = 80u64;
+priv const C_NEW_N: u64 = 88u64;
+priv const C_BUSY: u64 = 96u64;
+priv const C_TURN: u64 = 104u64;
+priv const C_RUNS: u64 = 112u64;
+priv const C_HOLD: u64 = 120u64;
+priv const C_LIVE: u64 = 128u64;
+priv const C_HANDOFFS: u64 = 136u64;
+priv const C_LOCAL_HEAD: u64 = 144u64;
+priv const C_LOCAL_TAIL: u64 = 152u64;
+priv const C_SPARE: u64 = 160u64;
+priv const C_SPARE_TAIL: u64 = 168u64;
+priv const C_SPARE_N: u64 = 176u64;
+priv const C_INBOX: u64 = 192u64;
+priv const C_SLEEPING: u64 = 200u64;
+priv const C_STARTED: u64 = 204u64;
+/// The node address in a `C_INBOX` word; the bits above count the nodes, up to [[VT_IN_MAX]].
+priv const VT_IN_PTR: u64 = 0x0000_FFFF_FFFF_FFFFu64;
+priv const VT_IN_MAX: u64 = 0xFFFFu64;
+/// How long one run must last before an idle carrier takes the only job waiting behind it
+/// ([[vt_idle]]): longer than a vthread's first run takes to reach its first park. Also how
+/// long a carrier leaves a burst of jobs to empty carriers ([[vt_next]]).
+priv const VT_LONE_NS: u64 = 100_000u64;
+/// How many woken vthreads a carrier runs in a row before it starts a job that waits behind
+/// them ([[vt_next]]). Go looks at its global queue every 61st pick for the same reason.
+priv const VT_START_EVERY: u64 = 61u64;
+/// The longest wait for a timer that a carrier asks the host for in one piece ([[vt_idle]]): a
+/// quarter of it is less than a wake costs.
+priv const VT_TIMER_LAST_NS: u64 = 16_000u64;
+/// Most unstarted jobs one steal moves ([[vt_steal]]).
+priv const VT_STEAL_MAX: u64 = 32u64;
+/// How many job nodes a carrier collects before it hands them back in one push, and the most the
+/// shared stack holds (88 bytes each) before a carrier frees its batch instead ([[vt_node_keep]]).
+priv const VT_SPARE_BATCH: u64 = 32u64;
+priv const VT_SPARE_MAX: u64 = 4096u64;
+/// Most finished records a carrier keeps. A kept record holds the pages its jobs touched: its
+/// header and the top of its stack, 32 KiB with 16 KiB pages, so about 2 MiB a carrier (at worst
+/// the whole 288 KiB record each, 18 MiB).
+/// shortcut: a kept record keeps every stack page a deep job touched, `madvise` them away when a
+/// profile shows the resident memory.
+priv const VT_CACHE_MAX: u64 = 64u64;
+/// Least env room a fresh record keeps, so a later fork with a larger packet can still reuse it.
+priv const VT_ENV_MIN: u64 = 256u64;
+
+/// A wait-table bucket: lock, owner, and the FIFO of vthreads parked on addresses hashing here.
+priv const VT_BUCKET_BYTES: u64 = 32u64;
+priv const B_LOCK: u64 = 0u64;
+priv const B_OWNER: u64 = 8u64;
+priv const B_HEAD: u64 = 16u64;
+priv const B_TAIL: u64 = 24u64;
+
+@target(os: "linux", os: "macos")
+priv shareable extern service VtCtxSys {
+    fn get(ucp: u64) -> i32 = "getcontext";
+    fn make(ucp: u64, func: u64, argc: i32) = "makecontext";
+    fn set(ucp: u64) -> i32 = "setcontext";
+}
+
+/// The switch. `swapcontext` saves and restores the signal mask with system calls on every
+/// switch; these save registers only. A vthread stays on one carrier thread and neither side
+/// changes its signal mask, so there is nothing else to carry over.
+@target(os: "linux", os: "macos")
+priv shareable extern service VtJmpSys {
+    fn save(buf: u64) -> i32 = "_setjmp";
+    fn jump(buf: u64, value: i32) = "_longjmp";
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service VtEntrySys {
+    @c_symbol("blood_rt_vt_entry") fn entry() -> std.ffi.CFn<u64>;
+}
+
+/// The switch where `_longjmp` is slow: the routine [[vt_switch_code]] maps, called by address.
+@target(os: "linux", os: "macos")
+priv shareable extern service VtSwitchCall { @indirect fn call(code: u64, save: u64, load: u64) -> u64; }
+
+/// `PROT_EXEC`, for the one page of [[vt_switch_code]].
+priv const VT_PROT_EXEC: i32 = 4i32;
+/// Where the switch routine keeps `x29`, `x30` and `sp` in a register block.
+priv const VT_SW_FP: u64 = 80u64;
+priv const VT_SW_LR: u64 = 88u64;
+priv const VT_SW_SP: u64 = 96u64;
+
+/// Maps the switch routine for Linux arm64 and returns its address; `0` elsewhere, or when the
+/// host refuses an executable page (then the switch is `_setjmp`/`_longjmp`). The routine takes
+/// two register blocks: it stores `x19`..`x30`, `sp` and `d8`..`d15` in the first, loads them from
+/// the second and returns, so to its caller it is a call that comes back when some vthread
+/// switches to the first block. A block for a vthread that never ran holds its entry address as
+/// `x30` and its stack top ([[vt_new]]).
+///
+/// glibc's `longjmp` reaches its register restore through two calls and leaves it by `br x30`,
+/// so every switch leaves two return addresses on the CPU's return stack that no return takes,
+/// and each return above the switch is then mispredicted: 5.1 ns a frame on an Apple M core
+/// (a C probe 13 frames deep: 83 ns a switch, 22 ns with this routine; macOS `_longjmp` leaves
+/// by `ret` and costs 18 ns there). The words are written before the page turns executable,
+/// which is when Linux brings the instruction cache in step.
+/// shortcut: machine code in a mapped page, replace with a switch intrinsic once a release
+/// carries one; x86-64 Linux keeps `_longjmp` until it is measured there.
+@overflow(wrap)
+priv fn vt_switch_code() -> u64 {
+    if !std.os.linux() || host_arch_word() != 2u64 { return 0u64 }
+    let at: u64 = provide { RtSys } { RtSys.mmap(0u64, VT_HEADER_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64) };
+    if at == 0u64 || at == MAP_FAILED { return 0u64 }
+    // stp x19..x30 and d8..d15 to [x0], sp through x9; the same loads from [x1]; ret.
+    rt_store_u64(at, 0u64, 0xa901_5815_a900_5013u64);
+    rt_store_u64(at, 8u64, 0xa903_6819_a902_6017u64);
+    rt_store_u64(at, 16u64, 0xa905_781d_a904_701bu64);
+    rt_store_u64(at, 24u64, 0xf900_3009_9100_03e9u64);
+    rt_store_u64(at, 32u64, 0x6d07_ac0a_6d06_a408u64);
+    rt_store_u64(at, 40u64, 0x6d09_bc0e_6d08_b40cu64);
+    rt_store_u64(at, 48u64, 0xa941_5835_a940_5033u64);
+    rt_store_u64(at, 56u64, 0xa943_6839_a942_6037u64);
+    rt_store_u64(at, 64u64, 0xa945_783d_a944_703bu64);
+    rt_store_u64(at, 72u64, 0x9100_013f_f940_3029u64);
+    rt_store_u64(at, 80u64, 0x6d47_ac2a_6d46_a428u64);
+    rt_store_u64(at, 88u64, 0x6d49_bc2e_6d48_b42cu64);
+    rt_store_u64(at, 96u64, 0x0000_0000_d65f_03c0u64);
+    if provide { RtSys } { RtSys.mprotect(at, VT_HEADER_BYTES, PROT_READ | VT_PROT_EXEC) } != 0i32 {
+        let _ = provide { RtSys } { RtSys.munmap(at, VT_HEADER_BYTES) };
+        return 0u64
+    }
+    at
+}
+
+/// `uc_stack.ss_sp`, `ss_size` and `uc_link` offsets in a `ucontext_t`.
+priv fn vt_uc_offsets() -> (u64, u64, u64) {
+    if std.os.linux() { (16u64, 32u64, 8u64) } else { (8u64, 16u64, 32u64) }
+}
+
+/// Bytes the env copy of a `pay`-byte packet takes above a record's stack.
+@inline
+@overflow(wrap)
+priv fn vt_env_bytes(pay: u64) -> u64 {
+    if pay == 0u64 { 0u64 } else if pay <= JOB_INLINE { 48u64 } else { (pay + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64 }
+}
+
+/// Gives record `rec`, fresh or finished, its next job: `code` over a copy of the `pay`-byte
+/// packet at `env` (which fits `VT_ENV_CAP`), counted on `live`.
+@overflow(wrap)
+priv fn vt_arm(rec: u64, code: u64, env: u64, pay: u64, live: u64) {
+    let env_at: u64 = if pay == 0u64 { 0u64 } else { rec + rt_load_u64(rec, VT_BYTES_OFF) - rt_load_u64(rec, VT_ENV_CAP) };
+    if pay != 0u64 { rt_memcpy(env_at, 0u64, env, 0u64, pay) }
+    rt_store_u64(rec, VT_CODE, code)
+    rt_store_u64(rec, VT_ENV, env_at)
+    rt_store_u64(rec, VT_LIVE, live)
+    // A backtrace on the vthread walks its own stack ([[capture_backtrace_from]]).
+    rt_store_u64(rec, VT_SAVED + 96u64, rec + VT_HEADER_BYTES + VT_GUARD_BYTES)
+    rt_store_u64(rec, VT_SAVED + 104u64, rec + rt_load_u64(rec, VT_BYTES_OFF))
+}
+
+/// A freshly mapped vthread record that will run `code` over a copy of the `pay`-byte packet at
+/// `env`, counted on `live` (`0`: report to nobody), or `0` when the host refuses the mapping.
+/// The copy sits above the stack, so the forking frame may return before the job runs.
+@overflow(wrap)
+pub fn vt_new(code: u64, env: u64, pay: u64, live: u64) -> u64 {
+    if std.os.target() is .Windows | .Wasm { return 0u64 }
+    if pay > VT_STACK_BYTES / 2u64 { return 0u64 }
+    // Every record of a process switches the same way, so the page that says how comes first.
+    let g: u64 = vt_page_ensure();
+    if g == 0u64 { return 0u64 }
+    let env_cap: u64 = max_u64(vt_env_bytes(pay), VT_ENV_MIN);
+    let bytes = VT_HEADER_BYTES + VT_GUARD_BYTES + VT_STACK_BYTES
+    let rec: u64 = provide { RtSys } { RtSys.mmap(0u64, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64) }
+    if rec == 0u64 || rec == MAP_FAILED { return 0u64 }
+    let _ = provide { RtSys } { RtSys.mprotect(rec + VT_HEADER_BYTES, VT_GUARD_BYTES, 0) }
+    rt_store_u64(rec, VT_BYTES_OFF, bytes)
+    rt_store_u64(rec, VT_ENV_CAP, env_cap)
+    vt_arm(rec, code, env, pay, live)
+    let ctx = rec + VT_SELF_CTX
+    let _ = provide { VtCtxSys } { VtCtxSys.get(ctx) }
+    let (sp_off, size_off, link_off) = vt_uc_offsets()
+    // macOS `makecontext` zeroes the whole stack it is told about, which would touch every page.
+    // So it is told only about the top [[VT_MAKE_BYTES]]; the frames grow down past that.
+    rt_store_u64(ctx, sp_off, rec + bytes - env_cap - VT_MAKE_BYTES)
+    rt_store_u64(ctx, size_off, VT_MAKE_BYTES)
+    rt_store_u64(ctx, link_off, 0u64)
+    if false { let _ = vt_entry(); () }
+    let entry = std.ffi.CFn.raw(provide { VtEntrySys } { VtEntrySys.entry() })
+    provide { VtCtxSys } { VtCtxSys.make(ctx, entry, 0i32) }
+    rt_store_u64(rec, VT_SW, rt_load_u64(g, VTG_SWITCH))
+    rt_store_u64(rec, VT_SELF_JB + VT_SW_LR, entry)
+    rt_store_u64(rec, VT_SELF_JB + VT_SW_SP, rec + bytes - env_cap)
+    rec
+}
+
+@inline
+@overflow(wrap)
+priv fn vt_tls_move(tls: u64, off: u64, save: u64, load: u64, slot: u64) {
+    rt_store_u64(save, slot << 3u64, rt_load_u64(tls, off));
+    rt_store_u64(tls, off, rt_load_u64(load, slot << 3u64))
+}
+
+/// Saves the task words in this thread's [[RtTls]] (and `STATE_ACTIVE_SCOPE`) to the block at
+/// `save` and installs the ones at `load`: the words a blocking worker sets around a job, plus
+/// `TLS_EXPORT_DEPTH` (a vthread only switches at its baseline depth). A block is a record's
+/// `VT_SAVED` (the vthread's words) or `VT_CSAVED` (the carrier's).
+@inline
+@overflow(wrap)
+priv fn vt_tls_switch(save: u64, load: u64) {
+    let tls: u64 = rt_tls_addr<RtTls>();
+    vt_tls_move(tls, TLS_POOL_RUN_HEAD, save, load, 0u64);
+    vt_tls_move(tls, TLS_PENDING_BOX, save, load, 1u64);
+    vt_tls_move(tls, TLS_PENDING_DROP, save, load, 2u64);
+    vt_tls_move(tls, TLS_CANCEL_CELL, save, load, 3u64);
+    vt_tls_move(tls, TLS_CANCEL_HUB, save, load, 4u64);
+    vt_tls_move(tls, TLS_MASK_DEPTH, save, load, 5u64);
+    vt_tls_move(tls, TLS_CONT_STATE, save, load, 6u64);
+    vt_tls_move(tls, TLS_JOB_ID, save, load, 7u64);
+    vt_tls_move(tls, TLS_POOL_ROOT_TAG, save, load, 8u64);
+    vt_tls_move(tls, TLS_CANCEL_WAIT, save, load, 9u64);
+    vt_tls_move(tls, std.sync.TLS_EXPORT_DEPTH, save, load, 10u64);
+    vt_tls_move(tls, TLS_STACK_LO, save, load, 12u64);
+    vt_tls_move(tls, TLS_STACK_HI, save, load, 13u64);
+    rt_store_u64(save, 88u64, rt_state_get(STATE_ACTIVE_SCOPE));
+    rt_state_set(STATE_ACTIVE_SCOPE, rt_load_u64(load, 88u64))
+}
+
+/// Runs vthread `rec` on this thread until it parks or finishes; `true` once it has finished.
+pub fn vt_resume(rec: u64) -> bool { vt_run(rec) != 0u64 }
+
+/// Runs vthread `rec` on this thread until a vthread switches back here: `rec`, or one that got
+/// the thread by a handoff since ([[vt_switch_to]]). Returns that vthread if it has finished, else `0`.
+@overflow(wrap)
+priv fn vt_run(rec: u64) -> u64 {
+    std.rt.atomic_store_at<u64>(rec + VT_STATE, VT_RUNNING, std.sync.Ordering.SeqCst);
+    let tls: u64 = rt_tls_addr<RtTls>()
+    let prev = rt_load_u64(tls, TLS_VT_CUR)
+    rt_store_u64(tls, TLS_VT_CUR, rec)
+    vt_tls_switch(rec + VT_CSAVED, rec + VT_SAVED)
+    let started: bool = rt_load_u64(rec, VT_STARTED) != 0u64;
+    rt_store_u64(rec, VT_STARTED, 1u64)
+    rt_store_u64(rec, VT_CJB, rec + VT_CARRIER_JB)
+    let sw: u64 = rt_load_u64(rec, VT_SW);
+    if sw != 0u64 {
+        let _ = provide { VtSwitchCall } { VtSwitchCall.call(sw, rec + VT_CARRIER_JB, rec + VT_SELF_JB) };
+    } else if provide { VtJmpSys } { VtJmpSys.save(rec + VT_CARRIER_JB) } == 0i32 {
+        if started {
+            provide { VtJmpSys } { VtJmpSys.jump(rec + VT_SELF_JB, 1i32) }
+        } else {
+            let _ = provide { VtCtxSys } { VtCtxSys.set(rec + VT_SELF_CTX) }
+        }
+    }
+    let back: u64 = rt_load_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR);
+    vt_tls_switch(back + VT_SAVED, rec + VT_CSAVED)
+    rt_store_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR, prev)
+    if std.rt.atomic_load_at<u64>(back + VT_STATE, std.sync.Ordering.SeqCst) == VT_DONE { back } else { 0u64 }
+}
+
+/// Switches from the running vthread back to its carrier; returns when the carrier resumes it.
+pub fn vt_suspend() {
+    let rec = vt_current()
+    if rec == 0u64 { return }
+    vt_switch_out(rec)
+}
+
+/// Saves running vthread `rec`'s registers and jumps to its carrier, inside [[vt_run]];
+/// returns when it is resumed.
+priv fn vt_switch_out(rec: u64) {
+    let sw: u64 = rt_load_u64(rec, VT_SW);
+    if sw != 0u64 {
+        let _ = provide { VtSwitchCall } { VtSwitchCall.call(sw, rec + VT_SELF_JB, rt_load_u64(rec, VT_CJB)) };
+    } else if provide { VtJmpSys } { VtJmpSys.save(rec + VT_SELF_JB) } == 0i32 {
+        provide { VtJmpSys } { VtJmpSys.jump(rt_load_u64(rec, VT_CJB), 1i32) }
+    }
+}
+
+/// The vthread a park on carrier `c` hands the thread to: the first one a vthread on `c` made
+/// runnable, when the carrier would pick it next anyway ([[vt_next]]: nothing else is queued
+/// there) and has no timer to fire first. `0` for none. Its own thread only, so no lock.
+@inline
+@overflow(wrap)
+priv fn vt_handoff_pick(c: u64) -> u64 {
+    let next: u64 = rt_load_u64(c, C_LOCAL_HEAD);
+    if next == 0u64
+        || std.rt.atomic_load_at<u64>(c + C_HEAD, std.sync.Ordering.Relaxed) != 0u64
+        || std.rt.atomic_load_at<u64>(c + C_NEW_N, std.sync.Ordering.Relaxed) != 0u64
+        || std.rt.atomic_load_at<u64>(c + C_INBOX, std.sync.Ordering.Relaxed) != 0u64
+        || rt_load_u64(c, C_TIMER_MIN) != 0u64
+    {
+        return 0u64
+    }
+    let after: u64 = rt_load_u64(next, VT_QNEXT);
+    rt_store_u64(c, C_LOCAL_HEAD, after);
+    if after == 0u64 { rt_store_u64(c, C_LOCAL_TAIL, 0u64) }
+    next
+}
+
+/// Switches from parking vthread `rec` straight to runnable `next` of the same carrier, with no
+/// pass through the carrier. `next` returns to the carrier registers `rec` would have (`VT_CJB`),
+/// and the carrier's run goes on ([[vt_run]]). A waker may have queued `rec` itself meanwhile:
+/// then it just runs on. Returns when `rec` is resumed.
+@overflow(wrap)
+priv fn vt_switch_to(rec: u64, next: u64) {
+    std.rt.atomic_store_at<u64>(next + VT_STATE, VT_RUNNING, std.sync.Ordering.SeqCst);
+    if next == rec { return }
+    let c: u64 = rt_load_u64(rec, VT_HOME);
+    std.rt.atomic_store_at<u64>(c + C_HANDOFFS, rt_load_u64(c, C_HANDOFFS) + 1u64, std.sync.Ordering.Relaxed);
+    rt_store_u64(next, VT_CJB, rt_load_u64(rec, VT_CJB));
+    vt_tls_switch(rec + VT_SAVED, next + VT_SAVED);
+    rt_store_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR, next);
+    let sw: u64 = rt_load_u64(rec, VT_SW);
+    if sw != 0u64 {
+        let _ = provide { VtSwitchCall } { VtSwitchCall.call(sw, rec + VT_SELF_JB, next + VT_SELF_JB) };
+    } else if provide { VtJmpSys } { VtJmpSys.save(rec + VT_SELF_JB) } == 0i32 {
+        provide { VtJmpSys } { VtJmpSys.jump(next + VT_SELF_JB, 1i32) }
+    }
+}
+
+/// The record of the vthread running on this thread, else `0`.
+@inline
+pub fn vt_current() -> u64 { rt_load_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR) }
+
+/// How many carriers run vthreads, when the caller is one; `0` on any other thread (one
+/// thread-local load decides). A vthread that spins for a peer gains only if this is above `1`.
+@inline
+pub fn vt_carriers_here() -> u64 {
+    if task_tls_read(TLS_VT_CUR) == 0u64 { return 0u64 }
+    let g: u64 = vt_page_loaded();
+    if g == 0u64 { 0u64 } else { rt_load_u64(g, VTG_CARRIERS) }
+}
+
+/// Whether the calling vthread's carrier has another vthread or an unstarted job queued (read
+/// without the queue lock, so a hint); `false` on any other thread. A vthread that spins while
+/// this holds keeps that work off the carrier.
+@inline
+@overflow(wrap)
+pub fn vt_carrier_has_work() -> bool {
+    let cur: u64 = task_tls_read(TLS_VT_CUR);
+    if cur == 0u64 { return false }
+    let c: u64 = rt_load_u64(cur, VT_HOME);
+    c != 0u64 && (rt_load_u64(c, C_LOCAL_HEAD) != 0u64 || std.rt.atomic_load_at<u64>(c + C_HEAD, std.sync.Ordering.Relaxed) != 0u64
+        || vt_waiting(c) != 0u64)
+}
+
+/// Unmaps a finished vthread's record and stack.
+pub fn vt_free(rec: u64) {
+    if rec == 0u64 { return }
+    let _ = provide { RtSys } { RtSys.munmap(rec, rt_load_u64(rec, VT_BYTES_OFF)) }
+}
+
+/// Keeps finished `rec` on its carrier `c` for [[vt_reuse]], or unmaps it once the carrier holds
+/// [[VT_CACHE_MAX]]. Its saved task words are cleared, as in a fresh record. Nothing else refers
+/// to a finished record: it left the wait table and the timer list when it last ran. Only `c`'s
+/// thread touches the cache, so a record never leaves the thread that started it (rule 1).
+@overflow(wrap)
+priv fn vt_recycle(c: u64, rec: u64) {
+    for slot: u64 in 0u64..VT_SAVED_WORDS { rt_store_u64(rec, VT_SAVED + (slot << 3u64), 0u64) }
+    let kept: u64 = rt_load_u64(c, C_FREE_N);
+    if kept >= VT_CACHE_MAX { return vt_free(rec) }
+    rt_store_u64(rec, VT_QNEXT, rt_load_u64(c, C_FREE));
+    rt_store_u64(c, C_FREE, rec);
+    rt_store_u64(c, C_FREE_N, kept + 1u64)
+}
+
+/// Takes the record carrier `c` finished last, if its env room holds `env_bytes`; else `0`. Its
+/// stack is mapped and warm, and its saved registers already wait in [[vt_entry]]'s loop.
+@overflow(wrap)
+priv fn vt_reuse(c: u64, env_bytes: u64) -> u64 {
+    let rec: u64 = rt_load_u64(c, C_FREE);
+    if rec == 0u64 || rt_load_u64(rec, VT_ENV_CAP) < env_bytes { return 0u64 }
+    rt_store_u64(c, C_FREE, rt_load_u64(rec, VT_QNEXT));
+    rt_store_u64(c, C_FREE_N, rt_load_u64(c, C_FREE_N) - 1u64);
+    rec
+}
+
+/// A vthread's first frame: runs its job as a blocking worker runs one (a [[PoolRunFrame]] on
+/// `TLS_POOL_RUN_HEAD`), reports it on its live word like a blocking job, and switches away.
+/// Resumed after that, the record has a new job ([[vt_reuse]]), so it loops.
+@c_fn("blood_rt_vt_entry")
+pub fn vt_entry() -> u64 {
+    loop {
+        let rec = vt_current()
+        if rec == 0u64 { break 0u64 }
+        let live: u64 = rt_load_u64(rec, VT_LIVE)
+        let depth: u64 = tls_get(std.sync.TLS_EXPORT_DEPTH)
+        rt_store_u64(rec, VT_BASE_EXPORT, depth)
+        rt_store_u64(rec, VT_BASE_ARENA, rt_state_get(STATE_ARENA_WM))
+        let frame = PoolRunFrame {
+            cell: 0u64, scope_node: 0u64, page: rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64),
+            slot: BLOCKING_ENTRY_ARG, exec_depth: HELP_DEPTH_MAX, prev_help: 0u64,
+            prev_root_tag: 0u64, live, heap_env: 0u64, export_depth: depth, prev_job_id: 0u64,
+        };
+        let frame_a: u64 = run_frame_addr(frame);
+        tls_set(TLS_POOL_RUN_HEAD, frame_a)
+        provide { JobSys } { JobSys.run(rt_load_u64(rec, VT_CODE), rt_load_u64(rec, VT_ENV)) }
+        let trap: u8 = tls_take_job_trap()
+        tls_set(TLS_POOL_RUN_HEAD, 0u64)
+        let _ = std.u64.black_box(frame_a)
+        if live != 0u64 {
+            if trap != 0u8 { blocking_done_trap(live, trap) } else { blocking_done(live) }
+        }
+        std.rt.atomic_store_at<u64>(rec + VT_STATE, VT_DONE, std.sync.Ordering.SeqCst)
+        vt_suspend()
+    }
+}
+
+/// The published runtime page, `0` until the first [[vt_fork]].
+@inline
+@overflow(wrap)
+priv fn vt_page_loaded() -> u64 {
+    if std.os.target() is .Windows | .Wasm { return 0u64 }
+    std.rt.atomic_load_at<u64>(root_at(ROOT_VT_PAGE), std.sync.Ordering.Acquire)
+}
+
+/// Maps and publishes the runtime page once (CAS on [[ROOT_VT_PAGE]], as [[pool_page]] does), after
+/// the pool page that vthread joins and scope exits wait through; `0` when the host refuses either.
+/// Carriers start on first placement ([[vt_carrier_up]]).
+@overflow(wrap)
+priv fn vt_page_ensure() -> u64 {
+    let have: u64 = vt_page_loaded();
+    if have != 0u64 { return have }
+    if pool_page() == 0u64 { return 0u64 }
+    let got: u64 = provide { RtSys } { RtSys.mmap(0u64, VT_PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0u64) };
+    if got == 0u64 || got == MAP_FAILED { return 0u64 }
+    let limit: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), std.sync.Ordering.Acquire);
+    let cpus: u64 = if limit != 0u64 { limit } else { cpu_count() };
+    rt_store_u64(got, VTG_CARRIERS, if cpus == 0u64 { 1u64 } else if cpus > VT_MAX_CARRIERS { VT_MAX_CARRIERS } else { cpus });
+    rt_store_u64(got, VTG_HOOK, rt_job_parts_fn(|| -> () { vt_hook_run() }).0);
+    let sw: u64 = vt_switch_code();
+    rt_store_u64(got, VTG_SWITCH, sw);
+    let (old, won): (u64, bool) = std.rt.atomic_cas_at<u64>(root_at(ROOT_VT_PAGE), 0u64, got, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    if won { return got }
+    if sw != 0u64 { let _ = provide { RtSys } { RtSys.munmap(sw, VT_HEADER_BYTES) }; () }
+    let _ = provide { RtSys } { RtSys.munmap(got, VT_PAGE_BYTES) };
+    old
+}
+
+/// How many carriers run vthreads: `BLOOD_THREADS` when set, as for `PoolTasks`, else the CPU
+/// count, at most [[VT_MAX_CARRIERS]]. Where vthreads cannot run (Windows, Wasm, or no runtime
+/// page) it is [[blocking_width]], the pool forks fall back to.
+pub fn vt_width() -> u64 {
+    let g: u64 = if std.os.target() is .Windows | .Wasm { 0u64 } else { vt_page_ensure() };
+    if g == 0u64 { blocking_width() } else { rt_load_u64(g, VTG_CARRIERS) }
+}
+
+/// Parks that pinned their carrier (fell through to the OS futex) since the process began.
+pub fn vt_pinned_parks() -> u64 {
+    let g: u64 = vt_page_loaded();
+    if g == 0u64 { 0u64 } else { std.rt.atomic_load_at<u64>(g + VTG_PINNED, std.sync.Ordering.Relaxed) }
+}
+
+/// Parks that switched straight to the next runnable vthread of their carrier, with no pass
+/// through the carrier ([[vt_switch_to]]), since the process began.
+@overflow(wrap)
+pub fn vt_handoffs() -> u64 {
+    let g: u64 = vt_page_loaded();
+    if g == 0u64 { return 0u64 }
+    let sum: u64 = 0u64;
+    for i: u64 in 0u64..rt_load_u64(g, VTG_CARRIERS) {
+        sum += std.rt.atomic_load_at<u64>(g + VTG_CARRIER0 + i * VT_CARRIER_BYTES + C_HANDOFFS, std.sync.Ordering.Relaxed)
+    }
+    sum
+}
+
+/// Whether vthread `rec` is parked in the wait table now.
+pub fn vt_is_parked(rec: u64) -> bool { std.rt.atomic_load_at<u64>(rec + VT_STATE, std.sync.Ordering.SeqCst) == VT_PARKED }
+
+/// The wait-table slot of futex address `addr`.
+@inline
+@overflow(wrap)
+priv fn vt_slot(addr: u64) -> u64 { ((addr >> 2u64) * 0x9E37_79B9_7F4A_7C15u64) >> 54u64 }
+
+@inline
+@overflow(wrap)
+priv fn vt_bucket(g: u64, addr: u64) -> u64 {
+    g + VTG_BUCKET0 + vt_slot(addr) * VT_BUCKET_BYTES
+}
+
+/// Counts the calling OS thread as a futex waiter on `addr` and returns the count word for
+/// [[vt_os_park_leave]] (`0`: none, where vthreads cannot run). Every OS futex wait sits between
+/// the two calls, so [[vt_wake]] can skip the OS wake for an address nobody waits on.
+///
+/// The count is per wait-table slot, because some thread (the main thread in a scope join) is
+/// parked for a whole run. Before the page exists the wait counts on [[ROOT_VT_EARLY_PARKS]]
+/// instead, which blocks every skip: a thread that parked uncounted would be stranded by one.
+/// Order (the waiter half of [[vt_wake]]'s): count (`SeqCst`), then re-read the word (`SeqCst`),
+/// then wait. Two addresses in one slot cost only a wake nobody needed.
+@inline
+@overflow(wrap)
+pub fn vt_os_park_enter(addr: u64) -> u64 {
+    if std.os.target() is .Windows | .Wasm { return 0u64 }
+    let g: u64 = vt_page_loaded();
+    let w: u64 = if g == 0u64 { root_at(ROOT_VT_EARLY_PARKS) } else { g + VTG_OSW0 + vt_slot(addr) * 4u64 };
+    let _ = std.rt.atomic_fetch_add_at<u32>(w, 1u32, std.sync.Ordering.SeqCst);
+    w
+}
+
+/// Ends the wait [[vt_os_park_enter]] counted on `w`, however it returned.
+@inline
+@overflow(wrap)
+pub fn vt_os_park_leave(w: u64) {
+    if w != 0u64 { let _ = std.rt.atomic_fetch_sub_at<u32>(w, 1u32, std.sync.Ordering.SeqCst) }
+}
+
+/// Takes bucket `b`'s lock. Every section under it is a leaf (list links and one CAS: no other
+/// lock, no wake, no trap), so it skips lockdep and its thread-local reads
+/// ([[mutex_try_lock_leaf_at]]).
+@inline
+@overflow(wrap)
+priv fn vt_bucket_lock(b: u64) {
+    let tid: u64 = pool_tid();
+    let spins: u64 = 0u64;
+    while !mutex_try_lock_leaf_at(b + B_LOCK, b + B_OWNER, tid) {
+        if spins < 32u64 {
+            pool_spin_pause(spins & 7u64);
+            spins = spins + 1u64
+        } else {
+            pool_yield()
+        }
+    }
+}
+
+/// Links `rec` at the tail of bucket `b` (bucket lock held).
+priv fn vt_bucket_link(b: u64, rec: u64) {
+    let tail: u64 = rt_load_u64(b, B_TAIL);
+    rt_store_u64(rec, VT_WNEXT, 0u64);
+    rt_store_u64(rec, VT_WPREV, tail);
+    if tail == 0u64 { rt_store_u64(b, B_HEAD, rec) } else { rt_store_u64(tail, VT_WNEXT, rec) }
+    rt_store_u64(b, B_TAIL, rec)
+}
+
+/// Unlinks `rec` from bucket `b` (bucket lock held) and takes it off the waiter count.
+@overflow(wrap)
+priv fn vt_bucket_unlink(g: u64, b: u64, rec: u64) {
+    let next: u64 = rt_load_u64(rec, VT_WNEXT);
+    let prev: u64 = rt_load_u64(rec, VT_WPREV);
+    if prev == 0u64 { rt_store_u64(b, B_HEAD, next) } else { rt_store_u64(prev, VT_WNEXT, next) }
+    if next == 0u64 { rt_store_u64(b, B_TAIL, prev) } else { rt_store_u64(next, VT_WPREV, prev) }
+    let _ = std.rt.atomic_fetch_sub_at<u64>(g + VTG_WAITERS, 1u64, std.sync.Ordering.SeqCst)
+}
+
+/// Takes `rec`, just claimed out of [[VT_PARKED]] by its own thread or its carrier, off its bucket.
+@overflow(wrap)
+priv fn vt_unpark_self(g: u64, rec: u64) {
+    let b: u64 = vt_bucket(g, rt_load_u64(rec, VT_WADDR));
+    vt_bucket_lock(b);
+    vt_bucket_unlink(g, b, rec);
+    mutex_unlock_leaf_at(b + B_LOCK, b + B_OWNER)
+}
+
+/// Tells carrier `c` its queues changed, and wakes it if it is about to sleep.
+@inline
+@overflow(wrap)
+priv fn vt_notify(c: u64) {
+    let _ = std.rt.atomic_fetch_add_at<u32>(c + C_IDLE, 1u32, std.sync.Ordering.SeqCst);
+    if std.rt.atomic_load_at<u32>(c + C_SLEEPING, std.sync.Ordering.SeqCst) != 0u32 { std.rt.wake_one_u32_raw(c + C_IDLE) }
+}
+
+/// Queues runnable `rec` on its home carrier and wakes the carrier if it is about to sleep. A
+/// vthread running on that carrier queues it on the carrier's own list instead: nobody else
+/// touches that list, and the carrier is awake.
+@overflow(wrap)
+priv fn vt_ready(rec: u64) {
+    let c: u64 = rt_load_u64(rec, VT_HOME);
+    rt_store_u64(rec, VT_QNEXT, 0u64);
+    let cur: u64 = vt_current();
+    if cur != 0u64 && rt_load_u64(cur, VT_HOME) == c {
+        let tail: u64 = rt_load_u64(c, C_LOCAL_TAIL);
+        if tail == 0u64 { rt_store_u64(c, C_LOCAL_HEAD, rec) } else { rt_store_u64(tail, VT_QNEXT, rec) }
+        rt_store_u64(c, C_LOCAL_TAIL, rec);
+        return
+    }
+    pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
+    let tail: u64 = rt_load_u64(c, C_TAIL);
+    if tail == 0u64 { rt_store_u64(c, C_HEAD, rec) } else { rt_store_u64(tail, VT_QNEXT, rec) }
+    rt_store_u64(c, C_TAIL, rec);
+    std.rt.mutex_unlock_at(c + C_LOCK, c + C_OWNER);
+    vt_notify(c)
+}
+
+/// Queues unstarted job `node` on carrier `c` from any thread, with no lock: one CAS links it
+/// at the head of `c`'s inbox and counts it in the word's high bits. The inbox word sits on a
+/// line `c` writes only when it takes the inbox or goes to sleep, so a thread that forks a
+/// flood keeps the line. Wakes `c` if it sleeps (`c` marks `C_SLEEPING` before its last look at
+/// the inbox, so one of the two sees the other), and calls a thief when `c` cannot start the
+/// job at once (it is running a vthread, or another job already waits) and no carrier looks or
+/// naps (`VTG_WATCH`): a thread that forks a flood then makes no system call for a thief that
+/// finds the carrier keeping up.
+@overflow(wrap)
+priv fn vt_push_new(g: u64, c: u64, node: u64) {
+    let old: u64 = std.rt.atomic_load_at<u64>(c + C_INBOX, std.sync.Ordering.Relaxed);
+    let n: u64 = loop {
+        let n: u64 = min_u64((old >> 48u64) + 1u64, VT_IN_MAX);
+        rt_store_u64(node, BLK_NODE_NEXT, old & VT_IN_PTR);
+        let (seen, won): (u64, bool) = std.rt.atomic_cas_at<u64>(c + C_INBOX, old, node | (n << 48u64), std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if won { break n }
+        old = seen
+    };
+    if std.rt.atomic_load_at<u32>(c + C_SLEEPING, std.sync.Ordering.SeqCst) != 0u32 {
+        let _ = std.rt.atomic_fetch_add_at<u32>(c + C_IDLE, 1u32, std.sync.Ordering.SeqCst);
+        std.rt.wake_one_u32_raw(c + C_IDLE)
+    }
+    if std.rt.atomic_load_at<u64>(g + VTG_WATCH, std.sync.Ordering.SeqCst) == 0u64
+        && std.rt.atomic_load_at<u64>(g + VTG_SPIN, std.sync.Ordering.SeqCst) == 0u64
+        && (n >= 2u64 || std.rt.atomic_load_at<u64>(c + C_NEW_N, std.sync.Ordering.SeqCst) != 0u64
+            || std.rt.atomic_load_at<u64>(c + C_BUSY, std.sync.Ordering.SeqCst) != 0u64)
+    {
+        vt_wake_thief(g, 1u64, false)
+    }
+}
+
+/// Keeps `node`, whose job carrier `c` just started, for a later fork; a node with a packet
+/// longer than `JOB_INLINE` is freed. `c` collects [[VT_SPARE_BATCH]] nodes on a list of its own,
+/// then links them onto `VTG_SPARE` with one CAS, or frees them when that holds [[VT_SPARE_MAX]].
+/// Freed one by one they would go back to the allocator of the thread that forked them, from
+/// another thread: glibc then shares its arena's first line between the forker and every carrier
+/// (Linux arm64, 100,000 forks at 8 carriers: 36 ms, and 24 ms with the frees kept off the arena).
+@overflow(wrap)
+priv fn vt_node_keep(g: u64, c: u64, node: u64) {
+    if rt_load_u64(node, BLK_NODE_PAY) > JOB_INLINE { return rt_free(node) }
+    let head: u64 = rt_load_u64(c, C_SPARE);
+    rt_store_u64(node, BLK_NODE_NEXT, head);
+    if head == 0u64 { rt_store_u64(c, C_SPARE_TAIL, node) }
+    rt_store_u64(c, C_SPARE, node);
+    let n: u64 = rt_load_u64(c, C_SPARE_N) + 1u64;
+    rt_store_u64(c, C_SPARE_N, n);
+    if n < VT_SPARE_BATCH { return }
+    rt_store_u64(c, C_SPARE, 0u64);
+    rt_store_u64(c, C_SPARE_N, 0u64);
+    let tail: u64 = rt_load_u64(c, C_SPARE_TAIL);
+    let old: u64 = std.rt.atomic_load_at<u64>(g + VTG_SPARE, std.sync.Ordering.Relaxed);
+    while (old >> 48u64) + n <= VT_SPARE_MAX {
+        rt_store_u64(tail, BLK_NODE_NEXT, old & VT_IN_PTR);
+        let (seen, won): (u64, bool) = std.rt.atomic_cas_at<u64>(g + VTG_SPARE, old, node | (((old >> 48u64) + n) << 48u64), std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if won { return }
+        old = seen
+    }
+    rt_store_u64(tail, BLK_NODE_NEXT, 0u64);
+    let cur: u64 = node;
+    while cur != 0u64 {
+        let next: u64 = rt_load_u64(cur, BLK_NODE_NEXT);
+        rt_free(cur);
+        cur = next
+    }
+}
+
+/// A kept node for a fork whose packet fits `JOB_INLINE`, `0` for none. One thread pops at a time
+/// (`VTG_SPARE_LOCK`, tried once: a second forker allocates), so the node it read the next link
+/// from cannot leave and come back under it; pushes need no lock.
+@overflow(wrap)
+priv fn vt_node_take(g: u64) -> u64 {
+    if std.rt.atomic_load_at<u64>(g + VTG_SPARE, std.sync.Ordering.Relaxed) == 0u64
+        || !std.rt.atomic_cas_at<u32>(g + VTG_SPARE_LOCK, 0u32, 1u32, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1
+    {
+        return 0u64
+    }
+    let old: u64 = std.rt.atomic_load_at<u64>(g + VTG_SPARE, std.sync.Ordering.SeqCst);
+    let node: u64 = loop {
+        let node: u64 = old & VT_IN_PTR;
+        if node == 0u64 { break 0u64 }
+        let (seen, won): (u64, bool) = std.rt.atomic_cas_at<u64>(g + VTG_SPARE, old, rt_load_u64(node, BLK_NODE_NEXT) | (((old >> 48u64) - 1u64) << 48u64), std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if won { break node }
+        old = seen
+    };
+    std.rt.atomic_store_at<u32>(g + VTG_SPARE_LOCK, 0u32, std.sync.Ordering.SeqCst);
+    node
+}
+
+/// How many job nodes wait on the shared stack for the next forks ([[vt_node_keep]]).
+@overflow(wrap)
+pub fn vt_spare_nodes() -> u64 {
+    let g: u64 = vt_page_loaded();
+    if g == 0u64 { 0u64 } else { std.rt.atomic_load_at<u64>(g + VTG_SPARE, std.sync.Ordering.SeqCst) >> 48u64 }
+}
+
+/// Moves carrier `c`'s inbox to the tail of its FIFO of unstarted jobs, oldest first (queue
+/// lock held, by `c` or by a thief). Three waiting jobs make a burst (`C_HOLD`, [[vt_next]]):
+/// two may be a pair that talks. A taken node belongs to the taker alone: a pusher reads only
+/// the inbox word. `c` takes its inbox when its FIFO runs empty, and a thief reads the count
+/// only when the FIFO alone holds too little ([[vt_steal]]), so the line is fetched once a batch.
+@overflow(wrap)
+priv fn vt_inbox_take(c: u64) {
+    if std.rt.atomic_load_at<u64>(c + C_INBOX, std.sync.Ordering.SeqCst) == 0u64 { return }
+    let newest: u64 = std.rt.atomic_swap_at<u64>(c + C_INBOX, 0u64, std.sync.Ordering.SeqCst) & VT_IN_PTR;
+    let cur: u64 = newest;
+    let oldest: u64 = 0u64;
+    let n: u64 = 0u64;
+    while cur != 0u64 {
+        let next: u64 = rt_load_u64(cur, BLK_NODE_NEXT);
+        rt_store_u64(cur, BLK_NODE_NEXT, oldest);
+        oldest = cur;
+        cur = next;
+        n = n + 1u64
+    }
+    let tail: u64 = rt_load_u64(c, C_NEW_TAIL);
+    if tail == 0u64 { rt_store_u64(c, C_NEW_HEAD, oldest) } else { rt_store_u64(tail, BLK_NODE_NEXT, oldest) }
+    rt_store_u64(c, C_NEW_TAIL, newest);
+    let have: u64 = rt_load_u64(c, C_NEW_N) + n;
+    std.rt.atomic_store_at<u64>(c + C_NEW_N, have, std.sync.Ordering.SeqCst);
+    if have >= 3u64 && rt_load_u64(c, C_HOLD) == 0u64 { std.rt.atomic_store_at<u64>(c + C_HOLD, 1u64, std.sync.Ordering.SeqCst) }
+}
+
+/// How many unstarted jobs wait on carrier `c`, in its FIFO and its inbox (a hint: read without
+/// the queue lock, and low for a moment while [[vt_inbox_take]] moves them).
+@inline
+@overflow(wrap)
+priv fn vt_waiting(c: u64) -> u64 {
+    std.rt.atomic_load_at<u64>(c + C_NEW_N, std.sync.Ordering.SeqCst) + (std.rt.atomic_load_at<u64>(c + C_INBOX, std.sync.Ordering.SeqCst) >> 48u64)
+}
+
+/// Gets one more carrier looking for unstarted jobs, unless one already looks or naps
+/// (`VTG_WATCH`: it looks again by itself, and a thief that just found nothing says another would too): wakes a sleeping
+/// carrier or starts one that never ran, one that hosts no vthread first. For an `offer`
+/// ([[vt_next]]) it gets `want` carriers, one for each offered job, and only ones that host no
+/// vthread, whoever else looks: no other carrier takes an offered job ([[vt_steal]]). Called whenever a job comes to wait behind a running
+/// vthread ([[vt_push_new]], [[vt_next]]) and when the last looking carrier stops with jobs still
+/// waiting ([[vt_idle]]). A carrier leaves `VTG_SPIN` before its last look ([[vt_idle]]), and
+/// every caller here queues first and reads `VTG_SPIN` second, so one of the two sees the other.
+@overflow(wrap)
+priv fn vt_wake_thief(g: u64, want: u64, offer: bool) {
+    if !offer
+        && (std.rt.atomic_load_at<u64>(g + VTG_SPIN, std.sync.Ordering.SeqCst) != 0u64
+            || std.rt.atomic_load_at<u64>(g + VTG_WATCH, std.sync.Ordering.SeqCst) != 0u64)
+    {
+        return
+    }
+    let need: u64 = want;
+    let n: u64 = rt_load_u64(g, VTG_CARRIERS);
+    if std.rt.atomic_load_at<u64>(g + VTG_PARKED, std.sync.Ordering.SeqCst) == 0u64
+        && std.rt.atomic_load_at<u64>(g + VTG_UP, std.sync.Ordering.SeqCst) >= n
+    {
+        return
+    }
+    for pass: u64 in 0u64..(if offer { 1u64 } else { 2u64 }) {
+        for i: u64 in 0u64..n {
+            let c: u64 = g + VTG_CARRIER0 + i * VT_CARRIER_BYTES;
+            let st: u32 = std.rt.atomic_load_at<u32>(c + C_STARTED, std.sync.Ordering.Acquire);
+            if st == 0u32 {
+                let _ = vt_carrier_up(c);
+                need = need - 1u64
+            } else if st == 2u32
+                && (pass == 1u64 || std.rt.atomic_load_at<u64>(c + C_LIVE, std.sync.Ordering.Relaxed) == 0u64)
+                && std.rt.atomic_cas_at<u32>(c + C_SLEEPING, 1u32, 2u32, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1
+            {
+                let _ = std.rt.atomic_fetch_add_at<u32>(c + C_IDLE, 1u32, std.sync.Ordering.SeqCst);
+                std.rt.wake_one_u32_raw(c + C_IDLE);
+                need = need - 1u64
+            }
+            if need == 0u64 { return }
+        }
+    }
+}
+
+/// The next vthread for carrier `c` to run, `0` for none, with `C_BUSY` set when there is one.
+/// It first moves the vthreads its own vthreads made runnable behind the queued ones.
+/// It takes a woken vthread first: a job it starts stays on `c` for good, and one it leaves
+/// can still start on an idle carrier ([[vt_steal]]). Every [[VT_START_EVERY]]th pick in a row
+/// starts a waiting job all the same, so woken vthreads never starve one. A carrier that already
+/// hosts a vthread does not start a job of a burst (`C_HOLD`, or two waiting) while another
+/// carrier hosts none: vthreads never migrate, so two that both want to run would share `c` for good.
+/// It offers the burst to empty carriers for [[VT_LONE_NS]] (`C_HOLD`) and starts what is left
+/// after that. One waiting job it starts at once: a pair that talks over a channel is fastest
+/// on one carrier. A job starts in a record `c` finished earlier, else a fresh one, and is
+/// homed on `c` from then on. A job no record can be mapped for runs on the carrier's own
+/// stack, where a park blocks the carrier.
+@overflow(wrap)
+priv fn vt_next(g: u64, c: u64) -> u64 {
+    loop {
+        pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
+        // Only once the FIFO is empty: the inbox line stays with a thread that forks a flood.
+        if rt_load_u64(c, C_NEW_HEAD) == 0u64 { vt_inbox_take(c) }
+        let local: u64 = rt_load_u64(c, C_LOCAL_HEAD);
+        if local != 0u64 {
+            let tail: u64 = rt_load_u64(c, C_TAIL);
+            if tail == 0u64 { rt_store_u64(c, C_HEAD, local) } else { rt_store_u64(tail, VT_QNEXT, local) }
+            rt_store_u64(c, C_TAIL, rt_load_u64(c, C_LOCAL_TAIL));
+            rt_store_u64(c, C_LOCAL_HEAD, 0u64);
+            rt_store_u64(c, C_LOCAL_TAIL, 0u64)
+        }
+        let rec: u64 = rt_load_u64(c, C_HEAD);
+        let node: u64 = rt_load_u64(c, C_NEW_HEAD);
+        let left: u64 = rt_load_u64(c, C_NEW_N);
+        let turn: u64 = rt_load_u64(c, C_TURN);
+        let start: bool = node != 0u64 && (rec == 0u64 || turn >= VT_START_EVERY);
+        let hold: u64 = rt_load_u64(c, C_HOLD);
+        if start && rec == 0u64 && rt_load_u64(c, C_LIVE) != 0u64 && (left >= 2u64 || hold != 0u64) {
+            let now: u64 = std.rt.monotonic_ns();
+            if (hold <= 1u64 || now < hold) && vt_has_empty(g, c) {
+                if hold <= 1u64 { std.rt.atomic_store_at<u64>(c + C_HOLD, now + VT_LONE_NS, std.sync.Ordering.SeqCst) }
+                std.rt.mutex_unlock_at(c + C_LOCK, c + C_OWNER);
+                vt_wake_thief(g, left, true);
+                break 0u64
+            }
+        }
+        if start {
+            let next: u64 = rt_load_u64(node, BLK_NODE_NEXT);
+            rt_store_u64(c, C_NEW_HEAD, next);
+            if next == 0u64 { rt_store_u64(c, C_NEW_TAIL, 0u64) }
+            left = left - 1u64;
+            std.rt.atomic_store_at<u64>(c + C_NEW_N, left, std.sync.Ordering.SeqCst);
+            if left == 0u64 { std.rt.atomic_store_at<u64>(c + C_HOLD, 0u64, std.sync.Ordering.SeqCst) }
+        } else if rec != 0u64 {
+            let next: u64 = rt_load_u64(rec, VT_QNEXT);
+            rt_store_u64(c, C_HEAD, next);
+            if next == 0u64 { rt_store_u64(c, C_TAIL, 0u64) }
+        }
+        rt_store_u64(c, C_TURN, if start || node == 0u64 { 0u64 } else { turn + 1u64 });
+        if start || rec != 0u64 {
+            let run: u64 = rt_load_u64(c, C_RUNS) + 1u64;
+            rt_store_u64(c, C_RUNS, run);
+            std.rt.atomic_store_at<u64>(c + C_BUSY, run, std.sync.Ordering.SeqCst)
+        }
+        std.rt.mutex_unlock_at(c + C_LOCK, c + C_OWNER);
+        if left != 0u64 && (start || rec != 0u64) { vt_wake_thief(g, 1u64, false) }
+        if !start { break rec }
+        let pay: u64 = rt_load_u64(node, BLK_NODE_PAY);
+        let code: u64 = rt_load_u64(node, BLK_NODE_CODE);
+        let live: u64 = rt_load_u64(node, BLK_NODE_LIVE);
+        let kept: u64 = vt_reuse(c, vt_env_bytes(pay));
+        let made: u64 = if kept != 0u64 { vt_arm(kept, code, node + BLK_NODE_ENV, pay, live); kept } else { vt_new(code, node + BLK_NODE_ENV, pay, live) };
+        if made == 0u64 {
+            blocking_run_node(node, false, false);
+            std.rt.atomic_store_at<u64>(c + C_BUSY, 0u64, std.sync.Ordering.SeqCst);
+            continue
+        }
+        vt_node_keep(g, c, node);
+        std.rt.atomic_store_at<u64>(c + C_LIVE, rt_load_u64(c, C_LIVE) + 1u64, std.sync.Ordering.Relaxed);
+        rt_store_u64(made, VT_HOME, c);
+        break made
+    }
+}
+
+/// Moves unstarted jobs to idle carrier `c` from a carrier that is running a vthread: half of
+/// what waits there, at most [[VT_STEAL_MAX]], when at least two wait. A single waiting job is
+/// left for its carrier, which often parks within microseconds and starts it beside its forker
+/// (a pair that talks over a channel then shares a carrier). It is taken only from `lone`, a
+/// carrier still in run `lone_run` ([[vt_idle]] watched it for [[VT_LONE_NS]]). A `c` that
+/// hosts no vthread also takes one job of a burst from a carrier that hosts one ([[vt_next]]). Two or more
+/// jobs that land on `c` are a burst it offers in turn once it hosts a vthread. Only
+/// unstarted jobs move: they have no stack, so rule 1 holds. Whether it moved any.
+@overflow(wrap)
+priv fn vt_steal(g: u64, c: u64, lone: u64, lone_run: u64) -> bool {
+    let n: u64 = rt_load_u64(g, VTG_CARRIERS);
+    let me: u64 = (c - g - VTG_CARRIER0) / VT_CARRIER_BYTES;
+    for k: u64 in 1u64..n {
+        let v: u64 = g + VTG_CARRIER0 + ((me + k) % n) * VT_CARRIER_BYTES;
+        let run: u64 = std.rt.atomic_load_at<u64>(v + C_BUSY, std.sync.Ordering.SeqCst);
+        let offered: bool = std.rt.atomic_load_at<u64>(v + C_HOLD, std.sync.Ordering.SeqCst) != 0u64
+            && std.rt.atomic_load_at<u64>(v + C_LIVE, std.sync.Ordering.Relaxed) != 0u64 && rt_load_u64(c, C_LIVE) == 0u64;
+        let min: u64 = if (v == lone && run == lone_run) || offered { 1u64 } else { 2u64 };
+        if (run == 0u64 && !offered) || (std.rt.atomic_load_at<u64>(v + C_NEW_N, std.sync.Ordering.SeqCst) < min && vt_waiting(v) < min) { continue }
+        pool_lock_no_hint(v + C_LOCK, v + C_OWNER);
+        vt_inbox_take(v);
+        let have: u64 = rt_load_u64(v, C_NEW_N);
+        let head: u64 = rt_load_u64(v, C_NEW_HEAD);
+        let tail: u64 = head;
+        let take: u64 = 0u64;
+        if have >= min && (offered || std.rt.atomic_load_at<u64>(v + C_BUSY, std.sync.Ordering.SeqCst) == run) {
+            take = if run == 0u64 { 1u64 } else { max_u64(min_u64(have / 2u64, VT_STEAL_MAX), 1u64) };
+            for _ in 1u64..take { tail = rt_load_u64(tail, BLK_NODE_NEXT) }
+            let rest: u64 = rt_load_u64(tail, BLK_NODE_NEXT);
+            rt_store_u64(v, C_NEW_HEAD, rest);
+            if rest == 0u64 { rt_store_u64(v, C_NEW_TAIL, 0u64) }
+            rt_store_u64(tail, BLK_NODE_NEXT, 0u64);
+            std.rt.atomic_store_at<u64>(v + C_NEW_N, have - take, std.sync.Ordering.SeqCst);
+            if have == take { std.rt.atomic_store_at<u64>(v + C_HOLD, 0u64, std.sync.Ordering.SeqCst) }
+        }
+        std.rt.mutex_unlock_at(v + C_LOCK, v + C_OWNER);
+        if take == 0u64 { continue }
+        pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
+        let own: u64 = rt_load_u64(c, C_NEW_TAIL);
+        if own == 0u64 { rt_store_u64(c, C_NEW_HEAD, head) } else { rt_store_u64(own, BLK_NODE_NEXT, head) }
+        rt_store_u64(c, C_NEW_TAIL, tail);
+        let mine: u64 = rt_load_u64(c, C_NEW_N) + take;
+        std.rt.atomic_store_at<u64>(c + C_NEW_N, mine, std.sync.Ordering.SeqCst);
+        if mine >= 2u64 && rt_load_u64(c, C_HOLD) == 0u64 { std.rt.atomic_store_at<u64>(c + C_HOLD, 1u64, std.sync.Ordering.SeqCst) }
+        std.rt.mutex_unlock_at(c + C_LOCK, c + C_OWNER);
+        return true
+    }
+    false
+}
+
+/// Whether a carrier other than `c` hosts no vthread (a hint: read without a lock).
+@overflow(wrap)
+priv fn vt_has_empty(g: u64, c: u64) -> bool {
+    for i: u64 in 0u64..rt_load_u64(g, VTG_CARRIERS) {
+        let v: u64 = g + VTG_CARRIER0 + i * VT_CARRIER_BYTES;
+        if v != c && std.rt.atomic_load_at<u64>(v + C_LIVE, std.sync.Ordering.Relaxed) == 0u64 { return true }
+    }
+    false
+}
+
+/// A carrier other than `c` that an unstarted job waits on, `0` for none; one that is running a
+/// vthread (`busy`) only.
+@overflow(wrap)
+priv fn vt_jobs_wait(g: u64, c: u64, busy: bool) -> u64 {
+    for i: u64 in 0u64..rt_load_u64(g, VTG_CARRIERS) {
+        let v: u64 = g + VTG_CARRIER0 + i * VT_CARRIER_BYTES;
+        if v != c && vt_waiting(v) != 0u64
+            && (!busy || std.rt.atomic_load_at<u64>(v + C_BUSY, std.sync.Ordering.SeqCst) != 0u64)
+        {
+            return v
+        }
+    }
+    0u64
+}
+
+/// Puts `rec` on carrier `c`'s timer list (on `c`'s thread only).
+/// shortcut: unsorted list scanned once its earliest deadline passes, switch to a heap when a
+/// benchmark shows the scan.
+priv fn vt_timer_arm(c: u64, rec: u64, deadline: u64) {
+    let head: u64 = rt_load_u64(c, C_TIMERS);
+    rt_store_u64(rec, VT_DEADLINE, deadline);
+    rt_store_u64(rec, VT_TNEXT, head);
+    rt_store_u64(rec, VT_TPREV, 0u64);
+    if head != 0u64 { rt_store_u64(head, VT_TPREV, rec) }
+    rt_store_u64(c, C_TIMERS, rec);
+    let min: u64 = rt_load_u64(c, C_TIMER_MIN);
+    if min == 0u64 || deadline < min { rt_store_u64(c, C_TIMER_MIN, deadline) }
+}
+
+priv fn vt_timer_unlink(c: u64, rec: u64) {
+    let next: u64 = rt_load_u64(rec, VT_TNEXT);
+    let prev: u64 = rt_load_u64(rec, VT_TPREV);
+    if prev == 0u64 { rt_store_u64(c, C_TIMERS, next) } else { rt_store_u64(prev, VT_TNEXT, next) }
+    if next != 0u64 { rt_store_u64(next, VT_TPREV, prev) }
+    rt_store_u64(rec, VT_DEADLINE, 0u64)
+}
+
+/// Makes every vthread whose timed park expired runnable, unless a waker claimed it first (the
+/// state CAS decides, so it is queued once). Returns the nanoseconds until the next deadline,
+/// `0` for none.
+@overflow(wrap)
+priv fn vt_fire_timers(g: u64, c: u64) -> u64 {
+    let min: u64 = rt_load_u64(c, C_TIMER_MIN);
+    if min == 0u64 { return 0u64 }
+    let now: u64 = std.rt.monotonic_ns();
+    if now < min { return min - now }
+    let next_min: u64 = 0u64;
+    let cur: u64 = rt_load_u64(c, C_TIMERS);
+    while cur != 0u64 {
+        let next: u64 = rt_load_u64(cur, VT_TNEXT);
+        let d: u64 = rt_load_u64(cur, VT_DEADLINE);
+        if d <= now {
+            vt_timer_unlink(c, cur);
+            let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(cur + VT_STATE, VT_PARKED, VT_RUNNABLE, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst);
+            if won {
+                vt_unpark_self(g, cur);
+                vt_ready(cur)
+            }
+        } else if next_min == 0u64 || d < next_min {
+            next_min = d
+        }
+        cur = next
+    }
+    rt_store_u64(c, C_TIMER_MIN, next_min);
+    if next_min == 0u64 { 0u64 } else { next_min - now }
+}
+
+/// Parks the carrier on its idle word until work is queued for it or `wait_ns` passes (`0`: until
+/// woken). The waits are raw futex calls: a carrier is not a vthread. It first watches the word
+/// and the other carriers' unstarted jobs ([[vt_steal]]) for [[SPIN_SCANS]] pauses, as an idle
+/// pool worker does and under the same `POOL_SPIN_SUPPRESS_OFF` gate: a wake that lands
+/// meanwhile costs the waker no system call. It counts in `VTG_SPIN` while it looks, and looks at
+/// the other carriers only if fewer than half as many already do as are not asleep (Go's rule
+/// for spinning threads); otherwise it watches its own words only. Before it
+/// sleeps it leaves `VTG_SPIN`, marks itself `C_SLEEPING`, and looks once more
+/// ([[vt_wake_thief]] has the order). If it is the last to stop looking and found work while
+/// jobs wait elsewhere, it sends another carrier to look. If that last look finds one job
+/// waiting behind a running vthread, it sleeps [[VT_LONE_NS]] at most and, if it slept that
+/// long, takes the job unless that run has ended. A carrier that offers its jobs ([[vt_next]])
+/// sleeps until the offer ends.
+///
+/// A wait for a timer (`wait_ns`) longer than [[VT_TIMER_LAST_NS]] asks the host for three
+/// quarters of it and comes back for the rest ([[vt_carrier_main]] measures again). The host ends
+/// a timed wait late by a share of its length (macOS: 15% to 26% measured, 237 us on 1 ms), so
+/// each step lands before the deadline and only the last, short one runs over: 15 us on 1 ms.
+///
+/// The first time round (`nap`) the sleep lasts [[VT_LONE_NS]] at most and the carrier counts in
+/// `VTG_WATCH` meanwhile; it comes back without `nap` and sleeps until woken. A fork that finds
+/// a carrier napping wakes no thief ([[vt_push_new]]): the napper looks again by itself, so a job
+/// forked behind a vthread that never parks moves within two naps. Whether it was the nap.
+@overflow(wrap)
+priv fn vt_idle(g: u64, c: u64, wait_ns: u64, nap: bool) -> bool {
+    let seq: u32 = std.rt.atomic_load_at<u32>(c + C_IDLE, std.sync.Ordering.SeqCst);
+    // As in Go: it looks at the other carriers only while fewer than half as many look as do
+    // not sleep, so the carriers a thin stream of jobs cannot feed stay off the busy ones' lines.
+    let thief: bool = 2u64 * std.rt.atomic_load_at<u64>(g + VTG_SPIN, std.sync.Ordering.SeqCst)
+        < sub_sat_u64(std.rt.atomic_load_at<u64>(g + VTG_UP, std.sync.Ordering.SeqCst), std.rt.atomic_load_at<u64>(g + VTG_PARKED, std.sync.Ordering.SeqCst));
+    if thief { let _ = std.rt.atomic_fetch_add_at<u64>(g + VTG_SPIN, 1u64, std.sync.Ordering.SeqCst); () }
+    let found: bool = false;
+    if pool_ld(rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64) + POOL_SPIN_SUPPRESS_OFF) == 0u64 {
+        for spins: u64 in 0u64..SPIN_SCANS {
+            if std.rt.atomic_load_at<u32>(c + C_IDLE, std.sync.Ordering.SeqCst) != seq
+                || std.rt.atomic_load_at<u64>(c + C_INBOX, std.sync.Ordering.SeqCst) != 0u64 || (thief && vt_steal(g, c, 0u64, 0u64))
+            {
+                found = true;
+                break
+            }
+            pool_spin_pause(spins)
+        }
+    }
+    let alone: bool = thief && std.rt.atomic_fetch_sub_at<u64>(g + VTG_SPIN, 1u64, std.sync.Ordering.SeqCst) == 1u64;
+    if found {
+        if alone && vt_jobs_wait(g, c, false) != 0u64 { vt_wake_thief(g, 1u64, false) }
+        return false
+    }
+    if nap { let _ = std.rt.atomic_fetch_add_at<u64>(g + VTG_WATCH, 1u64, std.sync.Ordering.SeqCst); () }
+    std.rt.atomic_store_at<u32>(c + C_SLEEPING, 1u32, std.sync.Ordering.SeqCst);
+    let _ = std.rt.atomic_fetch_add_at<u64>(g + VTG_PARKED, 1u64, std.sync.Ordering.SeqCst);
+    pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
+    vt_inbox_take(c);
+    let hold: u64 = if rt_load_u64(c, C_NEW_HEAD) == 0u64 { 0u64 } else { rt_load_u64(c, C_HOLD) };
+    let now: u64 = if hold == 0u64 { 0u64 } else { std.rt.monotonic_ns() };
+    let offer_ns: u64 = if hold > now { hold - now } else { 0u64 };
+    let empty: bool = rt_load_u64(c, C_HEAD) == 0u64 && (rt_load_u64(c, C_NEW_HEAD) == 0u64 || offer_ns != 0u64);
+    std.rt.mutex_unlock_at(c + C_LOCK, c + C_OWNER);
+    if empty && !vt_steal(g, c, 0u64, 0u64) {
+        let lone: u64 = if offer_ns != 0u64 { 0u64 } else { vt_jobs_wait(g, c, true) };
+        let run: u64 = if lone == 0u64 { 0u64 } else { std.rt.atomic_load_at<u64>(lone + C_BUSY, std.sync.Ordering.SeqCst) };
+        let cap: u64 = if offer_ns != 0u64 { offer_ns } else if run != 0u64 || nap { VT_LONE_NS } else { 0u64 };
+        let for_ns: u64 = if cap != 0u64 && (wait_ns == 0u64 || wait_ns > cap) { cap } else if wait_ns > VT_TIMER_LAST_NS { wait_ns - wait_ns / 4u64 } else { wait_ns };
+        let since: u64 = if run != 0u64 { std.rt.monotonic_ns() } else { 0u64 };
+        if for_ns == 0u64 { std.rt.park_u32_raw(c + C_IDLE, seq) } else { park_u32_timeout_raw(c + C_IDLE, seq, for_ns) }
+        // Woken early, it watches again from the start on its next way to sleep.
+        if run != 0u64 && std.rt.monotonic_ns() - since >= VT_LONE_NS { let _ = vt_steal(g, c, lone, run); () }
+    }
+    std.rt.atomic_store_at<u32>(c + C_SLEEPING, 0u32, std.sync.Ordering.SeqCst);
+    let _ = std.rt.atomic_fetch_sub_at<u64>(g + VTG_PARKED, 1u64, std.sync.Ordering.SeqCst);
+    if nap { let _ = std.rt.atomic_fetch_sub_at<u64>(g + VTG_WATCH, 1u64, std.sync.Ordering.SeqCst); () }
+    nap
+}
+
+/// A carrier's body: fires due timers, runs the next vthread ([[vt_next]]) until it parks or
+/// finishes (then keeps its record, [[vt_recycle]]), and idles when there is none.
+/// shortcut: carriers never retire, add an idle timeout when an embedder needs the threads back.
+@overflow(trap)
+pub fn vt_carrier_main(c: u64) -> u64 {
+    provide { ThreadSys } { ThreadSys.thread_init() };
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | POOL_WORKER_BIT | BLK_WORKER_BIT);
+    let _ = worker_try_enter();
+    let g: u64 = vt_page_loaded();
+    let napped: bool = false;
+    loop {
+        if g == 0u64 { break 0u64 }
+        let wait_ns: u64 = vt_fire_timers(g, c);
+        let rec: u64 = vt_next(g, c);
+        if rec == 0u64 {
+            napped = vt_idle(g, c, wait_ns, !napped);
+            continue
+        }
+        napped = false;
+        let done: u64 = vt_run(rec);
+        if done != 0u64 {
+            vt_recycle(c, done);
+            std.rt.atomic_store_at<u64>(c + C_LIVE, rt_load_u64(c, C_LIVE) - 1u64, std.sync.Ordering.Relaxed)
+        }
+        std.rt.atomic_store_at<u64>(c + C_BUSY, 0u64, std.sync.Ordering.SeqCst)
+    }
+}
+
+/// Starts carrier `c`'s OS thread through the pool's spawn helper (so it gets the crash
+/// `sigaltstack`), inside a trap firewall; whether the thread exists.
+@overflow(trap)
+priv fn vt_spawn_carrier(c: u64) -> bool {
+    let cell = BlockingSpawnCell { created: 0 };
+    let cell_a: u64 = blocking_spawn_cell_addr(cell);
+    let _ = rt_try_run(rt_job_parts_fn(|| -> () { let _ = spawn_worker_raw(c | POOL_VT_ARG_TAG, cell_a) }));
+    let created: bool = std.rt.atomic_load_at<u64>(cell_a, std.sync.Ordering.SeqCst) != 0u64;
+    let _ = std.u64.black_box(cell_a);
+    created
+}
+
+/// Whether carrier `c` runs, starting it on first use.
+/// shortcut: carriers are not charged to the shared OS-thread budget, charge them when
+/// `VirtualTasks` and `PoolTasks` are measured together.
+@overflow(trap)
+priv fn vt_carrier_up(c: u64) -> bool {
+    loop {
+        let st: u32 = std.rt.atomic_load_at<u32>(c + C_STARTED, std.sync.Ordering.Acquire);
+        if st == 2u32 { return true }
+        if st == 0u32 && std.rt.atomic_cas_at<u32>(c + C_STARTED, 0u32, 1u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1 {
+            let ok: bool = vt_spawn_carrier(c);
+            if ok { let _ = std.rt.atomic_fetch_add_at<u64>(rt_atomic_load_u64(root_at(ROOT_VT_PAGE), 0u64) + VTG_UP, 1u64, std.sync.Ordering.SeqCst); () }
+            std.rt.atomic_store_at<u32>(c + C_STARTED, if ok { 2u32 } else { 0u32 }, std.sync.Ordering.Release);
+            return ok
+        }
+        pool_yield()
+    }
+}
+
+/// Queues `code` over a copy of the `pay`-byte packet at `env` as a vthread counted on `live`
+/// (the caller counted it already). The job waits in the inbox of the forking vthread's carrier,
+/// or of the first carrier when the forker is not a vthread, until that carrier or an idle one starts it
+/// ([[vt_next]], [[vt_steal]]); it stays where it starts. `false`, with nothing queued and
+/// `live` untouched, when vthreads cannot run here (Windows, Wasm), the job copy cannot be
+/// allocated, or no carrier thread can start.
+/// shortcut: every thread that is not a vthread forks to the first carrier, give each its own
+/// when a benchmark forks from several OS threads at once.
+@overflow(trap)
+pub fn vt_fork(live: u64, code: u64, env: u64, pay: u64) -> bool {
+    if std.os.target() is .Windows | .Wasm { return false }
+    let g: u64 = vt_page_ensure();
+    if g == 0u64 { return false }
+    let n: u64 = rt_load_u64(g, VTG_CARRIERS);
+    let cur: u64 = vt_current();
+    let home: u64 = if cur == 0u64 { 0u64 } else { (rt_load_u64(cur, VT_HOME) - g - VTG_CARRIER0) / VT_CARRIER_BYTES };
+    for k: u64 in 0u64..n {
+        let c: u64 = g + VTG_CARRIER0 + ((home + k) % n) * VT_CARRIER_BYTES;
+        if vt_carrier_up(c) {
+            let spare: u64 = if pay <= JOB_INLINE { vt_node_take(g) } else { 0u64 };
+            let node: u64 = if spare == 0u64 { blocking_node_new(live, code, env, pay) } else { blocking_node_fill(spare, live, code, env, pay) };
+            if node == 0u64 { return false }
+            vt_push_new(g, c, node);
+            return true
+        }
+    }
+    false
+}
+
+/// The index of the carrier the calling vthread is homed on, [[VT_MAX_CARRIERS]] when the caller
+/// is not a vthread.
+@overflow(wrap)
+pub fn vt_carrier() -> u64 {
+    let cur: u64 = vt_current();
+    let g: u64 = vt_page_loaded();
+    if cur == 0u64 || g == 0u64 { return VT_MAX_CARRIERS }
+    (rt_load_u64(cur, VT_HOME) - g - VTG_CARRIER0) / VT_CARRIER_BYTES
+}
+
+/// Hands request `op` to the vthread runtime through [[enter_blocking]] and the page's hook behind
+/// it. Whether the runtime handled it.
+@inline
+priv fn vt_call(op: u64, a0: u64, a1: u32, a2: u64) -> bool {
+    task_tls_write(TLS_VT_ARG0, a0);
+    task_tls_write(TLS_VT_ARG1, a2);
+    task_tls_write(TLS_VT_REQ, (op << 32u64) | a1.to_u64());
+    let _ = enter_blocking(.Readiness);
+    task_tls_read(TLS_VT_ARG0) != 0u64
+}
+
+/// Runs the request [[vt_call]] left in this thread's words. Reached only through `VTG_HOOK`.
+@overflow(wrap)
+priv fn vt_hook_run() {
+    let tls: u64 = rt_tls_addr<RtTls>();
+    let req: u64 = rt_load_u64(tls, TLS_VT_REQ);
+    let op: u64 = req >> 32u64;
+    let a1: u64 = req & 0xFFFF_FFFFu64;
+    let a0: u64 = rt_load_u64(tls, TLS_VT_ARG0);
+    let a2: u64 = rt_load_u64(tls, TLS_VT_ARG1);
+    rt_store_u64(tls, TLS_VT_REQ, 0u64);
+    let rec: u64 = rt_load_u64(tls, TLS_VT_CUR);
+    let ok: bool = if op == VT_REQ_WAKE {
+        vt_wake_on(vt_page_loaded(), a0, a1 != 0u64)
+    } else if rec == 0u64 {
+        false
+    } else if op == VT_REQ_PARK {
+        vt_park_on(rec, a0, (a1 & 0xFFFF_FFFFu64).to_u32(), a2)
+    } else {
+        vt_sleep_on(rec, a0)
+    };
+    rt_store_u64(rt_tls_addr<RtTls>(), TLS_VT_ARG0, if ok { 1u64 } else { 0u64 })
+}
+
+/// The vthread side of `std.rt.park_u32` and `std.rt.park_u32_timeout`: parks the running
+/// vthread while `*addr == expected`, for at most `timeout_ns` (`0`: until woken), and lets its
+/// carrier run others. `false` when the caller must park the OS thread instead: it is not a
+/// vthread (one load decides), or it is pinned ([[vt_park_on]]). Returns early like a futex may.
+@inline
+pub fn vt_park(addr: u64, expected: u32, timeout_ns: u64) -> bool {
+    if task_tls_read(TLS_VT_CUR) == 0u64 { return false }
+    vt_call(VT_REQ_PARK, addr, expected, timeout_ns)
+}
+
+/// [[vt_park]] for vthread `rec`. Pinned, so `false`, while it sits in an `@export` frame it
+/// entered, holds a `Mutex` there (`TLS_HELD_MUTEX`), or has live arena memory: the carrier's
+/// words for those do not follow a vthread.
+///
+/// Futex order: mark `Parked`, count the waiter (`SeqCst`), link under the bucket lock, then
+/// re-read the word. A waker that claims it from here on queues it on the home carrier, which
+/// is this thread, so it is resumed only after the switch below. The switch goes straight to the
+/// next runnable vthread when the carrier would pick that one anyway ([[vt_handoff_pick]]).
+@cold
+@overflow(wrap)
+priv fn vt_park_on(rec: u64, addr: u64, expected: u32, timeout_ns: u64) -> bool {
+    let tls: u64 = rt_tls_addr<RtTls>();
+    let c: u64 = rt_load_u64(rec, VT_HOME);
+    let g: u64 = vt_page_loaded();
+    if c == 0u64 || g == 0u64 { return false }
+    if rt_load_u64(tls, std.sync.TLS_HELD_MUTEX) != 0u64
+        || rt_load_u64(tls, std.sync.TLS_EXPORT_DEPTH) > rt_load_u64(rec, VT_BASE_EXPORT)
+        || rt_state_get(STATE_ARENA_WM) > rt_load_u64(rec, VT_BASE_ARENA)
+    {
+        let _ = std.rt.atomic_fetch_add_at<u64>(g + VTG_PINNED, 1u64, std.sync.Ordering.Relaxed);
+        return false
+    }
+    rt_store_u64(rec, VT_WADDR, addr);
+    std.rt.atomic_store_at<u64>(rec + VT_STATE, VT_PARKED, std.sync.Ordering.SeqCst);
+    let _ = std.rt.atomic_fetch_add_at<u64>(g + VTG_WAITERS, 1u64, std.sync.Ordering.SeqCst);
+    let b: u64 = vt_bucket(g, addr);
+    vt_bucket_lock(b);
+    vt_bucket_link(b, rec);
+    mutex_unlock_leaf_at(b + B_LOCK, b + B_OWNER);
+    if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.SeqCst) != expected {
+        if std.rt.atomic_cas_at<u64>(rec + VT_STATE, VT_PARKED, VT_RUNNING, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1 {
+            vt_unpark_self(g, rec);
+            return true
+        }
+    } else if timeout_ns != 0u64 {
+        vt_timer_arm(c, rec, add_sat_u64(std.rt.monotonic_ns(), timeout_ns))
+    }
+    let next: u64 = vt_handoff_pick(c);
+    if next == 0u64 { vt_switch_out(rec) } else { vt_switch_to(rec, next) }
+    if rt_load_u64(rec, VT_DEADLINE) != 0u64 { vt_timer_unlink(c, rec) }
+    true
+}
+
+/// The vthread side of `std.rt.wake_one_u32` and `std.rt.wake_all_u32`: makes one (`all`: every)
+/// vthread parked on `addr` runnable. Whether the caller must still issue the OS wake: always
+/// when no vthread ever ran (one load decides), never when `wake_one` woke a vthread, and
+/// otherwise only when an OS thread may be waiting on `addr` ([[vt_os_park_enter]]), which saves
+/// a system call per wake that has nobody to reach.
+///
+/// One `SeqCst` fence after the caller's store to `*addr`, then the counts, before any lock (the
+/// other half of [[vt_park_on]]'s order and of [[vt_os_park_enter]]'s). A waiter this reads as
+/// absent counted itself after the fence, so its own re-read of the word sees the store.
+@inline
+pub fn vt_wake(addr: u64, all: bool) -> bool {
+    let g: u64 = vt_page_loaded();
+    if g == 0u64 { return true }
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    let woke: bool = std.rt.atomic_load_at<u64>(g + VTG_WAITERS, std.sync.Ordering.SeqCst) != 0u64
+        && vt_call(VT_REQ_WAKE, addr, if all { 1u32 } else { 0u32 }, 0u64);
+    if woke && !all { return false }
+    std.rt.atomic_load_at<u32>(g + VTG_OSW0 + vt_slot(addr) * 4u64, std.sync.Ordering.SeqCst) != 0u32
+        || std.rt.atomic_load_at<u32>(root_at(ROOT_VT_EARLY_PARKS), std.sync.Ordering.SeqCst) != 0u32
+}
+
+/// [[vt_wake]] once waiters exist. A waiter is claimed by CAS out of [[VT_PARKED]]; one a timer
+/// or its own re-read claimed first is skipped.
+@cold
+@overflow(wrap)
+priv fn vt_wake_on(g: u64, addr: u64, all: bool) -> bool {
+    if g == 0u64 { return false }
+    let b: u64 = vt_bucket(g, addr);
+    let chain: u64 = 0u64;
+    vt_bucket_lock(b);
+    let cur: u64 = rt_load_u64(b, B_HEAD);
+    while cur != 0u64 {
+        let next: u64 = rt_load_u64(cur, VT_WNEXT);
+        if rt_load_u64(cur, VT_WADDR) == addr
+            && std.rt.atomic_cas_at<u64>(cur + VT_STATE, VT_PARKED, VT_RUNNABLE, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1
+        {
+            vt_bucket_unlink(g, b, cur);
+            rt_store_u64(cur, VT_QNEXT, chain);
+            chain = cur;
+            if !all { break }
+        }
+        cur = next
+    }
+    mutex_unlock_leaf_at(b + B_LOCK, b + B_OWNER);
+    let woke: bool = chain != 0u64;
+    while chain != 0u64 {
+        let next: u64 = rt_load_u64(chain, VT_QNEXT);
+        vt_ready(chain);
+        chain = next
+    }
+    woke
+}
+
+/// `std.sys.Clock.sleep` on a vthread: a timed park on a word nobody wakes, so the carrier runs
+/// others meanwhile. `false` when the caller must sleep the OS thread ([[vt_park]]).
+@inline
+pub fn vt_sleep(ns: u64) -> bool {
+    if task_tls_read(TLS_VT_CUR) == 0u64 { return false }
+    vt_call(VT_REQ_SLEEP, ns, 0u32, 0u64)
+}
+
+@overflow(wrap)
+priv fn vt_sleep_on(rec: u64, ns: u64) -> bool {
+    let deadline: u64 = add_sat_u64(std.rt.monotonic_ns(), ns);
+    loop {
+        let now: u64 = std.rt.monotonic_ns();
+        if now >= deadline { return true }
+        if !vt_park_on(rec, rec + VT_SLEEP, 0u32, deadline - now) { return false }
+    }
+}

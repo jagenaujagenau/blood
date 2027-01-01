@@ -2475,11 +2475,16 @@ test "R4: exported callback-capturing fork, det nested raw forks, race, par_map,
     assert std.rt.task_tls_read(std.rt.TLS_PENDING_DROP) == 0u64
 }
 
-/// The waiter nodes on `hub_a`'s list are exactly `want` (head first), and every node's `prev`
-/// names the node before it.
+/// The waiters of `hub_a` are exactly `want`: the ones in its two slots first, then the nodes on
+/// its list (head first), where every node's `prev` names the node before it.
 priv fn hub_waiters_are(hub_a: u64, want: Vec<u64>) -> bool {
     let ha = cancel_hub_addrs(hub_a)
-    loop (cur: u64 = std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Acquire), prev: u64 = 0u64, i: u64 = 0u64) {
+    let s0 = std.rt.atomic_load_at<u64>(ha.slot0_a, std.sync.Ordering.Acquire)
+    let s1 = std.rt.atomic_load_at<u64>(ha.slot1_a, std.sync.Ordering.Acquire)
+    let n0: u64 = if s0 != 0u64 { 1u64 } else { 0u64 }
+    let in_slots: u64 = if s1 != 0u64 { n0 + 1u64 } else { n0 }
+    if in_slots > want.len() || (s0 != 0u64 && want[0] != s0) || (s1 != 0u64 && want[n0] != s1) { return false }
+    loop (cur: u64 = std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Acquire), prev: u64 = 0u64, i: u64 = in_slots) {
         if cur == 0u64 { break i == want.len() }
         if i >= want.len() || want[i] != cur { break false }
         let wn = cancel_wait_node_addrs(cur)
@@ -2511,22 +2516,32 @@ test "CancelHub waiters and children unlink in O(1) at head, middle and tail, an
     let aa = cancel_wait_node_addr(a)
     let ba = cancel_wait_node_addr(b)
     let ca = cancel_wait_node_addr(c)
+    // Two waiters hold the hub's slots, so the next three go on the list.
+    let s0 = std.rt.cancel_wait_futex_node(0u64)
+    let s1 = std.rt.cancel_wait_futex_node(0u64)
+    let s0a = cancel_wait_node_addr(s0)
+    let s1a = cancel_wait_node_addr(s1)
+    assert std.rt.cancel_wait_register(tok, s0) && std.rt.cancel_wait_register(tok, s1)
     assert std.rt.cancel_wait_register(tok, a) && std.rt.cancel_wait_register(tok, b) && std.rt.cancel_wait_register(tok, c)
-    assert hub_waiters_are(hub_a, [ca, ba, aa])
+    assert hub_waiters_are(hub_a, [s0a, s1a, ca, ba, aa])
     std.rt.cancel_wait_unregister(a)
-    assert hub_waiters_are(hub_a, [ca, ba])
+    assert hub_waiters_are(hub_a, [s0a, s1a, ca, ba])
     std.rt.cancel_wait_unregister(c)
-    assert hub_waiters_are(hub_a, [ba])
+    assert hub_waiters_are(hub_a, [s0a, s1a, ba])
     assert std.rt.cancel_wait_register(tok, a) && std.rt.cancel_wait_register(tok, c)
-    assert hub_waiters_are(hub_a, [ca, aa, ba])
+    assert hub_waiters_are(hub_a, [s0a, s1a, ca, aa, ba])
     std.rt.cancel_wait_unregister(a)
-    assert hub_waiters_are(hub_a, [ca, ba])
+    assert hub_waiters_are(hub_a, [s0a, s1a, ca, ba])
     std.rt.cancel_wait_unregister(a)
     std.rt.cancel_wait_unregister(a)
-    assert hub_waiters_are(hub_a, [ca, ba])
+    assert hub_waiters_are(hub_a, [s0a, s1a, ca, ba])
     std.rt.cancel_wait_unregister(b)
     std.rt.cancel_wait_unregister(c)
     std.rt.cancel_wait_unregister(c)
+    assert hub_waiters_are(hub_a, [s0a, s1a])
+    std.rt.cancel_wait_unregister(s0)
+    std.rt.cancel_wait_unregister(s1)
+    std.rt.cancel_wait_unregister(s1)
     assert hub_waiters_are(hub_a, [])
 
     let k1 = det_scope_enter(tok, std.Option<u64>.None, 2u64)
@@ -2660,7 +2675,7 @@ test "unregister waits out a fire that detached the node and still owes it a wak
     // Detach the way a fire does, without its wake: the node is pinned and off the list.
     let chain = cancel_hub_detach_tree(hub_a, 0u64, 0u64, false)
     assert chain == cancel_wait_node_addr(node) && hub_waiters_are(hub_a, [])
-    assert cell32_load(node.inner.firing, std.sync.Ordering.Acquire) == 1u32
+    assert cell32_load(node.inner.firing, std.sync.Ordering.Acquire) == CANCEL_SLOT0_TAG
     assert cancel_hub_detach_tree(hub_a, 0u64, 0u64, false) == 0u64
     assert !std.rt.cancel_wait_register(tok, std.rt.cancel_wait_futex_node(0u64))
     cancel_wait_wake_futex_chain(chain)
@@ -2668,6 +2683,56 @@ test "unregister waits out a fire that detached the node and still owes it a wak
     assert cell32_load(node.inner.firing, std.sync.Ordering.Acquire) == 0u32
     std.rt.cancel_wait_unregister(node)
     std.rt.cancel_wait_unregister(node)
+    det_scope_exit(f)
+}
+
+test "a futex waiter outside an @export frame waits in a hub slot, and a fire takes it from there" {
+    let f = det_scope_enter(make_cancel_token(0u64, 0u64), std.Option<u64>.None, 1u64)
+    let tok = ScopeFrame.token(f)
+    let hub_a = cancel_hub_slot_addr(f.hub)
+    let ha = cancel_hub_addrs(hub_a)
+    let wa = ScopeCell32 { cell: 0u32 }
+    let wb = ScopeCell32 { cell: 0u32 }
+    let wc = ScopeCell32 { cell: 0u32 }
+    let a = std.rt.cancel_wait_futex_node(cell32_addr(wa))
+    let b = std.rt.cancel_wait_futex_node(cell32_addr(wb))
+    let c = std.rt.cancel_wait_futex_node(cell32_addr(wc))
+    let aa = cancel_wait_node_addr(a)
+    let ba = cancel_wait_node_addr(b)
+    let ca = cancel_wait_node_addr(c)
+    assert std.rt.cancel_wait_register(tok, a) && std.rt.cancel_wait_register(tok, b) && std.rt.cancel_wait_register(tok, c)
+    assert std.rt.atomic_load_at<u64>(ha.slot0_a, std.sync.Ordering.Acquire) == aa
+    assert std.rt.atomic_load_at<u64>(ha.slot1_a, std.sync.Ordering.Acquire) == ba
+    assert std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Acquire) == ca
+    // A slot a waiter left is the next one taken, and leaving twice changes nothing.
+    std.rt.cancel_wait_unregister(a)
+    std.rt.cancel_wait_unregister(a)
+    assert hub_waiters_are(hub_a, [ba, ca])
+    assert std.rt.cancel_wait_register(tok, a)
+    assert hub_waiters_are(hub_a, [aa, ba, ca])
+    // A poll waiter stays on the list: a VM-fiber fire must be able to leave it linked.
+    let poll = std.rt.cancel_poll_node(1u64)
+    std.rt.cancel_wait_unregister(b)
+    assert std.rt.cancel_wait_register(tok, poll)
+    assert hub_waiters_are(hub_a, [aa, cancel_wait_node_addr(poll), ca])
+    std.rt.cancel_wait_unregister(poll)
+    assert std.rt.cancel_wait_register(tok, b)
+    // The fire takes all three, pinned, and refuses a waiter that comes after.
+    let chain = cancel_hub_detach_tree(hub_a, 0u64, 0u64, false)
+    assert hub_waiters_are(hub_a, [])
+    assert cell32_load(a.inner.firing, std.sync.Ordering.Acquire) == CANCEL_SLOT0_TAG
+    assert cell32_load(b.inner.firing, std.sync.Ordering.Acquire) == CANCEL_SLOT1_TAG
+    assert cell32_load(c.inner.firing, std.sync.Ordering.Acquire) == 1u32
+    assert !std.rt.cancel_wait_register(tok, std.rt.cancel_wait_futex_node(0u64))
+    assert hub_waiters_are(hub_a, [])
+    cancel_wait_wake_futex_chain(chain)
+    assert cell32_load(wa, std.sync.Ordering.Acquire) == 1u32 && cell32_load(wb, std.sync.Ordering.Acquire) == 1u32 && cell32_load(wc, std.sync.Ordering.Acquire) == 1u32
+    assert cell32_load(a.inner.firing, std.sync.Ordering.Acquire) == 0u32 && cell32_load(b.inner.firing, std.sync.Ordering.Acquire) == 0u32
+    std.rt.cancel_wait_unregister(a)
+    std.rt.cancel_wait_unregister(b)
+    std.rt.cancel_wait_unregister(c)
+    std.rt.cancel_wait_unregister(a)
+    assert cell_load(a.inner.linked_hub, std.sync.Ordering.Acquire) == 0u64 && cell_load(b.inner.linked_hub, std.sync.Ordering.Acquire) == 0u64
     det_scope_exit(f)
 }
 
@@ -4143,7 +4208,7 @@ priv layer WrapOffPoolTasks: Tasks {
             std.rt.task_tls_write(std.rt.TLS_PENDING_BOX, 0u64)
             std.rt.task_tls_write(std.rt.TLS_PENDING_DROP, 0u64)
         }
-        let id = if std.rt.fibers_active() { det_fork_id(frame, job) } else { blocking_fork_id(frame, job) }
+        let id = if std.rt.fibers_active() { det_fork_id(frame, job) } else { blocking_fork_id(frame, job, false) }
         if pb != 0u64 || pd != 0u64 {
             std.rt.task_tls_write(std.rt.TLS_PENDING_BOX, pb)
             std.rt.task_tls_write(std.rt.TLS_PENDING_DROP, pd)
@@ -4945,7 +5010,9 @@ priv fn hub_waiter_count(hub_a: u64) -> u64 {
     let ha = cancel_hub_addrs(hub_a)
     std.rt.mutex_lock_at(ha.lock_a, ha.owner_a)
     defer std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
-    loop (cur: u64 = std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Relaxed), n: u64 = 0u64) {
+    let n0: u64 = if std.rt.atomic_load_at<u64>(ha.slot0_a, std.sync.Ordering.Acquire) != 0u64 { 1u64 } else { 0u64 }
+    let in_slots: u64 = if std.rt.atomic_load_at<u64>(ha.slot1_a, std.sync.Ordering.Acquire) != 0u64 { n0 + 1u64 } else { n0 }
+    loop (cur: u64 = std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Relaxed), n: u64 = in_slots) {
         if cur == 0u64 || n >= 1024u64 { break n }
         let next = std.rt.atomic_load_at<u64>(cancel_wait_node_addrs(cur).next_a, std.sync.Ordering.Relaxed)
         continue(next, n + 1u64)

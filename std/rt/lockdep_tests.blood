@@ -1613,9 +1613,16 @@ priv fn child_cancel_source_retire_body() {
                 src.cancel();
                 std.rt.cancel_wait_unregister(wn);
             } else if mode == 1u64 {
-                let wn: std.tasks.CancelWaitNode = std.rt.cancel_wait_futex_node(0u64);
-                let _ = std.rt.cancel_wait_register(src.token(), wn);
-                std.rt.cancel_wait_unregister(wn);
+                // Two waiters fill the hub's lock-free slots, so the third takes the hub lock.
+                let w1: std.tasks.CancelWaitNode = std.rt.cancel_wait_futex_node(0u64);
+                let w2: std.tasks.CancelWaitNode = std.rt.cancel_wait_futex_node(0u64);
+                let w3: std.tasks.CancelWaitNode = std.rt.cancel_wait_futex_node(0u64);
+                let _ = std.rt.cancel_wait_register(src.token(), w1);
+                let _ = std.rt.cancel_wait_register(src.token(), w2);
+                let _ = std.rt.cancel_wait_register(src.token(), w3);
+                std.rt.cancel_wait_unregister(w3);
+                std.rt.cancel_wait_unregister(w2);
+                std.rt.cancel_wait_unregister(w1);
             } else {
                 src.cancel();
             }

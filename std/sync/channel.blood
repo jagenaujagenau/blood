@@ -812,11 +812,16 @@ priv fn chan_spin_until_changed(seq_a: u64, seq: u32) -> bool {
 /// Whether bounded user-space spinning is profitable (native execution only, skipping single-core,
 /// oversubscribed (`pool_p_held_relaxed > eff`), or Clotmon-suppressed (`POOL_SPIN_SUPPRESS_OFF != 0`)
 /// pools and WASM; does not call `pool_page` or any syscall so VM fiber purity is preserved).
+/// On a vthread the pool's tokens say nothing, so the carrier count decides: without this a
+/// vthread never spun, parked on every empty or full ring, and retried a lost ring CAS with no
+/// backoff (w4 mpmc at 8 carriers: 16.2 ms, 3.8 ms with it).
 /// Treats uninitialized `ROOT_POOL_CPUS == 0` conservatively as unknown (no spin) unless a running
 /// pool page reports effective target `> 1` (mirroring `pool_target_on`).
 @inline
 priv fn chan_can_spin() -> bool {
     if std.perf.steps() != 0 || std.os.target_os() == 3 { return false }
+    let carriers = std.rt.vt_carriers_here();
+    if carriers != 0 { return carriers > 1 }
     let cpus = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_CPUS), Ordering.Relaxed);
     if cpus == 1 { return false }
     let page = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), Ordering.Relaxed);
@@ -831,6 +836,14 @@ priv fn chan_can_spin() -> bool {
     }
     cpus > 1
 }
+
+/// Whether to spin for the peer of an empty or full channel before parking: [[chan_can_spin]],
+/// unless the caller is a vthread whose own carrier has work queued. That work may be the peer,
+/// which cannot run until the caller parks (w4 pingpong with both ends on one carrier: p50
+/// 0.334 us spinning, 0.250 us parking at once). Backing off a lost ring CAS stays on
+/// [[chan_can_spin]].
+@inline
+priv fn chan_can_wait() -> bool { chan_can_spin() && !std.rt.vt_carrier_has_work() }
 
 /// Single-slice park bound (1 us) while waiting for an in-flight Vyukov-ring peer that already
 /// claimed a slot to publish its next sequence word.
@@ -1657,7 +1670,7 @@ priv fn chan_send_try_or_park<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64,
 
 @cold
 priv fn chan_send_full<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, move rem: T) -> std.Result<(), SendError<T>> {
-    loop (cur: T = rem, allow_spin: bool = chan_can_spin()) {
+    loop (cur: T = rem, allow_spin: bool = chan_can_wait()) {
         if allow_spin && rp != 0 {
             let spin_p: u32 = std.rt.atomic_load_at<u32>(rp + RING_SEND_SPIN_OFF, Ordering.Relaxed);
             let (cur2, keep_spin): (T, bool) = loop (item_s: T = move cur, budget: u32 = chan_ring_spin_budget(spin_p)) {
@@ -1712,7 +1725,7 @@ priv fn chan_send_full<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, move r
         match move res {
             .Ok { .. } => break .Ok { value: () },
             .Err { error } => match error {
-                .Full { item: back } => continue(back, chan_can_spin()),
+                .Full { item: back } => continue(back, chan_can_wait()),
                 .Closed { item: back } => break .Err { error: .Closed { item: back } },
             },
         }
@@ -2034,7 +2047,7 @@ priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, ma
         let b = q.max_cap > 0;
         if chan_buf_len<T>(q.out_buf) == 0 && chan_buf_len<T>(q.in_buf) == 0 {
             if q.closed { (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Closed }, false, 0, false, rem_inflight, pos_after)) }
-            else if maybe_spin && chan_can_spin() {
+            else if maybe_spin && chan_can_wait() {
                 let s = std.rt.atomic_load_at<u32>(a.ne, Ordering.Relaxed);
                 let _ = std.rt.atomic_cas_at<u32>(a.wp, CHAN_WAKE_IDLE, CHAN_WAKE_SPIN, Ordering.Relaxed, Ordering.Relaxed);
                 (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, false, s, true, rem_inflight, pos_after))
@@ -2087,7 +2100,7 @@ priv fn chan_recv_empty<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> T 
                 RingRecvRes.Slow => return chan_recv_slow<T>(a, rp)?,
             }
         }
-        if chan_can_spin() {
+        if chan_can_wait() {
             let spin_p: u32 = std.rt.atomic_load_at<u32>(rp + RING_RECV_SPIN_OFF, Ordering.Relaxed);
             let sealed: bool = loop (budget: u32 = chan_ring_spin_budget(spin_p)) {
                 let (st, left) = ring_spin_recv(rp, budget);

@@ -103,6 +103,10 @@ priv shareable extern service PoolHookSys { @c_symbol("blood_rt_pool_hook") fn h
 @target(os = "linux", os = "macos", os = "windows")
 priv shareable extern service PoolHookCall { @indirect fn call(fp: u64, op: u64, page: u64, a: u64, b: u64, c: u64) -> u64; }
 
+/// Calls the vthread hook ([[vt_hook_dispatch]]): job code over its env, as `JobSys.run` calls it.
+@target(os = "linux", os = "macos")
+priv shareable extern service VtHookCall { @indirect fn call(code: u64, env: u64) -> u64; }
+
 priv const POOL_HOOK_ENTER: u64 = 1u64;
 priv const POOL_HOOK_EXIT: u64 = 2u64;
 priv const POOL_HOOK_THREAD_EXIT: u64 = 3u64;
@@ -439,6 +443,8 @@ priv const WIN_ERROR_INVALID_HANDLE: u32 = 6
 /// `2` a `std.rt.OffPoolTasks` worker bound to that page ([[blocking_worker_main_on]]).
 priv const POOL_RESCUE_ARG_TAG: u64 = 1
 priv const POOL_BLOCKING_ARG_TAG: u64 = 2
+/// Tag `3` on a carrier address starts a vthread carrier ([[vt_carrier_main]]).
+priv const POOL_VT_ARG_TAG: u64 = 3
 pub const POOL_TIDS_OFF: u64 = 256u64;
 pub const POOL_DEQUES_OFF: u64 = 1024u64;
 /// Inline chunk-0 slot count (and slots per overflow chunk).
@@ -5110,6 +5116,23 @@ pub fn pool_host_wait_slice_ns() -> u64 {
     pool_wait_slice_ns_on(page)
 }
 
+/// Whether [[pool_host_wait_slice_ns]] is `0`, for the park of a vthread, which asks at every
+/// park. Two loads answer while the compute pool is not running and no blocking job was ever
+/// admitted (`BLK_USED_OFF`): then every count [[pool_blocking_retry_slice_ns_on]] reads under its
+/// lock is `0`. That is every park of a program that forks only vthreads.
+@inline
+@overflow(wrap)
+priv fn pool_wait_unsliced() -> bool {
+    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
+    if page == 0 { return true }
+    if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire) != POOL_RUNNING
+        && std.rt.atomic_load_at<u64>(page + BLK_USED_OFF, std.sync.Ordering.SeqCst) == 0
+    {
+        return true
+    }
+    pool_wait_slice_ns_on(page) == 0
+}
+
 /// [[pool_host_wait_slice_ns]] on `page`: the slice of every wait that must not outlive a rescue
 /// pass nobody will make (a contended `Mutex`, a scope join, a host wait). Never blocks.
 @overflow(wrap)
@@ -7396,6 +7419,7 @@ pub fn pool_thread_entry(arg: u64) -> u64 {
         let tag: u64 = arg & 3;
         if tag == POOL_RESCUE_ARG_TAG { return pool_rescue_main(arg - tag) }
         if tag == POOL_BLOCKING_ARG_TAG { return blocking_worker_main_on(arg - tag, true) }
+        if tag == POOL_VT_ARG_TAG { return vt_carrier_main(arg - tag) }
     }
     pool_worker_run(arg, true)
 }
@@ -10165,6 +10189,12 @@ priv fn block_token_out_addr(o: BlockTokenOut) -> u64 = @intrinsic("atomic_addr"
 /// callers skip it.
 @overflow(trap)
 pub fn enter_blocking(kind: BlockKind) -> BlockToken {
+    // shortcut: vthread requests ride this call because the pinned compiler names it a runtime
+    // boundary, give them their own `RT_PROCESS_BOUNDARIES` entry once a release carries one.
+    if task_tls_read(TLS_VT_REQ) != 0u64 {
+        vt_hook_dispatch()
+        return block_token_none()
+    }
     if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return block_token_none() }
     let out = BlockTokenOut {}
     let out_a = block_token_out_addr(out)
@@ -10360,7 +10390,8 @@ priv fn park_point_next_step(budget: WaitBudget, now: u64, last_step: u64, slice
 /// accounting, and `min_last_now` is ignored when `timeout_ns` is `.None` or `.Some(0)`. Each wait
 /// step is clamped to [[pool_host_wait_slice_ns]] (re-queried every step: bounded whenever no
 /// rescue thread is confirmed running) and re-runs [[pool_block_hint]] on timeout so the pool
-/// cannot strand. Under the VM's fibers it is a plain fiber park.
+/// cannot strand. An untimed wait on a vthread parks the vthread at once when that slice is `0`:
+/// it has no runnable token to hand off. Under the VM's fibers it is a plain fiber park.
 @overflow(trap)
 pub fn park_point(
     addr: u64,
@@ -10369,6 +10400,13 @@ pub fn park_point(
     min_last_now: u64 = 0,
 ) {
     if timeout_ns is .Some(0) { return }
+    // A vthread holds no runnable token, and its park frees the carrier. It skips the handoff
+    // unless the pool needs this waiter to look again (a nonzero slice).
+    if timeout_ns is .None && task_tls_read(TLS_VT_CUR) != 0u64 && pool_wait_unsliced()
+        && vt_park(addr, expect, 0u64)
+    {
+        return
+    }
     // A finite wait's monotonic deadline starts before the handoff, so a slow handoff counts
     // against it. An untimed or sleep-only (`std.u64.MAX`) wait skips `park_point`'s own clock
     // reads (nested `park_u32_timeout` may still sample `monotonic_ns()`, including on pool-sliced
@@ -10538,6 +10576,21 @@ pub fn pool_block_hint() {
     let _ = provide { PoolHookCall } {
         PoolHookCall.call(fp, POOL_HOOK_BLOCK_HINT, page, 0u64, 0u64, 0u64)
     };
+}
+
+/// Runs a pending vthread request ([[vt_call]]) through the hook on [[ROOT_VT_PAGE]]. With no
+/// page there is no vthread runtime, and the request is answered "not handled". The hook is
+/// called directly, not through `JobSys.run`: it takes no arena memory, so there is no mark to
+/// restore, and a park or wake saves two thread-local reads.
+@overflow(wrap)
+priv fn vt_hook_dispatch() {
+    let g: u64 = if std.os.target() is .Windows | .Wasm { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_VT_PAGE), .Acquire) };
+    if g == 0u64 {
+        task_tls_write(TLS_VT_REQ, 0u64);
+        task_tls_write(TLS_VT_ARG0, 0u64);
+        return ()
+    }
+    let _ = provide { VtHookCall } { VtHookCall.call(rt_load_u64(g, VTG_HOOK), 0u64) };
 }
 
 /// [[pool_block_hint]]'s in-pool handoff body on `page`, reached via `POOL_HOOK_BLOCK_HINT`.
