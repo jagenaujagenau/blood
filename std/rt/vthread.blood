@@ -500,10 +500,18 @@ priv fn vt_fire_timers(g: u64, c: u64) -> u64 {
 }
 
 /// Parks the carrier on its idle word until a vthread is queued or `wait_ns` passes (`0`: until
-/// woken). The waits are raw futex calls: a carrier is not a vthread.
+/// woken). The waits are raw futex calls: a carrier is not a vthread. It first watches the word
+/// for [[SPIN_SCANS]] pauses, as an idle pool worker does and under the same
+/// `POOL_SPIN_SUPPRESS_OFF` gate: a wake that lands meanwhile costs the waker no system call.
 @overflow(wrap)
 priv fn vt_idle(c: u64, wait_ns: u64) {
     let seq: u32 = std.rt.atomic_load_at<u32>(c + C_IDLE, std.sync.Ordering.SeqCst);
+    if pool_ld(rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64) + POOL_SPIN_SUPPRESS_OFF) == 0u64 {
+        for spins: u64 in 0u64..SPIN_SCANS {
+            if std.rt.atomic_load_at<u32>(c + C_IDLE, std.sync.Ordering.SeqCst) != seq { return }
+            pool_spin_pause(spins)
+        }
+    }
     std.rt.atomic_store_at<u32>(c + C_SLEEPING, 1u32, std.sync.Ordering.SeqCst);
     pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
     let empty: bool = rt_load_u64(c, C_HEAD) == 0u64;
