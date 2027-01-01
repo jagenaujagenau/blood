@@ -9,6 +9,15 @@ namespace std.rt;
 
 /// Word 58 of [[RtTls]]: the record of the vthread running on this carrier, else `0`.
 pub const TLS_VT_CUR: u64 = 464u64;
+/// Words 59..62 of [[RtTls]]: a request to the vthread runtime and its three arguments, passed
+/// across [[enter_blocking]] ([[vt_call]]). `TLS_VT_ARG0` carries the answer back.
+priv const TLS_VT_REQ: u64 = 472u64;
+priv const TLS_VT_ARG0: u64 = 480u64;
+priv const TLS_VT_ARG1: u64 = 488u64;
+priv const TLS_VT_ARG2: u64 = 496u64;
+priv const VT_REQ_PARK: u64 = 1u64;
+priv const VT_REQ_WAKE: u64 = 2u64;
+priv const VT_REQ_SLEEP: u64 = 3u64;
 
 /// Vthread record header, one block of words at the start of the mapping:
 /// - `VT_CODE`, `VT_ENV`, `VT_LIVE`: the job, its env copy (at the top of the stack, `0` for
@@ -65,6 +74,7 @@ priv const VT_DONE: u64 = 4u64;
 /// - `VTG_WAITERS`: vthreads linked in the wait table (`SeqCst`), on its own line.
 /// - `VTG_NEXT`: round-robin placement cursor. `VTG_CARRIERS`: carrier count, fixed at mapping.
 /// - `VTG_PINNED`: parks that fell through to the OS futex ([[vt_pinned_parks]]).
+/// - `VTG_HOOK`: code address of [[vt_hook_run]], written before the page is published.
 /// - `VTG_CARRIER0`: [[VT_MAX_CARRIERS]] carriers of `VT_CARRIER_BYTES`.
 /// - `VTG_BUCKET0`: [[VT_BUCKETS]] wait-table buckets of `VT_BUCKET_BYTES`.
 priv const VT_PAGE_BYTES: u64 = 65536u64;
@@ -72,6 +82,7 @@ priv const VTG_WAITERS: u64 = 0u64;
 priv const VTG_NEXT: u64 = 128u64;
 priv const VTG_CARRIERS: u64 = 136u64;
 priv const VTG_PINNED: u64 = 144u64;
+priv const VTG_HOOK: u64 = 152u64;
 priv const VTG_CARRIER0: u64 = 256u64;
 priv const VTG_BUCKET0: u64 = 16384u64;
 pub const VT_MAX_CARRIERS: u64 = 64u64;
@@ -253,6 +264,7 @@ priv fn vt_page_ensure() -> u64 {
     if got == 0u64 || got == MAP_FAILED { return 0u64 }
     let cpus: u64 = cpu_count();
     rt_store_u64(got, VTG_CARRIERS, if cpus == 0u64 { 1u64 } else if cpus > VT_MAX_CARRIERS { VT_MAX_CARRIERS } else { cpus });
+    rt_store_u64(got, VTG_HOOK, rt_job_parts_fn(|| -> () { vt_hook_run() }).0);
     let (old, won): (u64, bool) = std.rt.atomic_cas_at<u64>(root_at(ROOT_VT_PAGE), 0u64, got, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
     if won { return got }
     let _ = provide { RtSys } { RtSys.munmap(got, VT_PAGE_BYTES) };
@@ -280,7 +292,6 @@ priv fn vt_bucket(g: u64, addr: u64) -> u64 {
 }
 
 /// Links `rec` at the tail of bucket `b` (bucket lock held).
-@overflow(wrap)
 priv fn vt_bucket_link(b: u64, rec: u64) {
     let tail: u64 = rt_load_u64(b, B_TAIL);
     rt_store_u64(rec, VT_WNEXT, 0u64);
@@ -338,7 +349,6 @@ priv fn vt_pop(c: u64) -> u64 {
 /// Puts `rec` on carrier `c`'s timer list (on `c`'s thread only).
 /// shortcut: unsorted list scanned once its earliest deadline passes, switch to a heap when a
 /// benchmark shows the scan.
-@overflow(wrap)
 priv fn vt_timer_arm(c: u64, rec: u64, deadline: u64) {
     let head: u64 = rt_load_u64(c, C_TIMERS);
     rt_store_u64(rec, VT_DEADLINE, deadline);
@@ -350,7 +360,6 @@ priv fn vt_timer_arm(c: u64, rec: u64, deadline: u64) {
     if min == 0u64 || deadline < min { rt_store_u64(c, C_TIMER_MIN, deadline) }
 }
 
-@overflow(wrap)
 priv fn vt_timer_unlink(c: u64, rec: u64) {
     let next: u64 = rt_load_u64(rec, VT_TNEXT);
     let prev: u64 = rt_load_u64(rec, VT_TPREV);
@@ -481,15 +490,50 @@ pub fn vt_fork(live: u64, code: u64, env: u64, pay: u64) -> bool {
     false
 }
 
+/// Hands request `op` to the vthread runtime through [[enter_blocking]], a call the compiler
+/// treats as a runtime boundary, and the page's hook behind it. So a wait or a wake
+/// in code that never forks a vthread neither links this runtime nor counts as reaching the
+/// host. Whether the runtime handled it.
+@inline
+priv fn vt_call(op: u64, a0: u64, a1: u64, a2: u64) -> bool {
+    task_tls_write(TLS_VT_ARG0, a0);
+    task_tls_write(TLS_VT_ARG1, a1);
+    task_tls_write(TLS_VT_ARG2, a2);
+    task_tls_write(TLS_VT_REQ, op);
+    let _ = enter_blocking(.Readiness);
+    task_tls_read(TLS_VT_ARG0) != 0u64
+}
+
+/// Runs the request [[vt_call]] left in this thread's words. Reached only through `VTG_HOOK`.
+@overflow(wrap)
+priv fn vt_hook_run() {
+    let tls: u64 = rt_tls_addr<RtTls>();
+    let op: u64 = rt_load_u64(tls, TLS_VT_REQ);
+    let a0: u64 = rt_load_u64(tls, TLS_VT_ARG0);
+    let a1: u64 = rt_load_u64(tls, TLS_VT_ARG1);
+    let a2: u64 = rt_load_u64(tls, TLS_VT_ARG2);
+    rt_store_u64(tls, TLS_VT_REQ, 0u64);
+    let rec: u64 = rt_load_u64(tls, TLS_VT_CUR);
+    let ok: bool = if op == VT_REQ_WAKE {
+        vt_wake_on(vt_page_loaded(), a0, a1 != 0u64)
+    } else if rec == 0u64 {
+        false
+    } else if op == VT_REQ_PARK {
+        vt_park_on(rec, a0, (a1 & 0xFFFF_FFFFu64).to_u32(), a2)
+    } else {
+        vt_sleep_on(rec, a0)
+    };
+    rt_store_u64(rt_tls_addr<RtTls>(), TLS_VT_ARG0, if ok { 1u64 } else { 0u64 })
+}
+
 /// The vthread side of `std.rt.park_u32` and `std.rt.park_u32_timeout`: parks the running
 /// vthread while `*addr == expected`, for at most `timeout_ns` (`0`: until woken), and lets its
 /// carrier run others. `false` when the caller must park the OS thread instead: it is not a
-/// vthread, or it is pinned ([[vt_park_on]]). Returns early like a futex may.
+/// vthread (one load decides), or it is pinned ([[vt_park_on]]). Returns early like a futex may.
 @inline
 pub fn vt_park(addr: u64, expected: u32, timeout_ns: u64) -> bool {
-    let rec: u64 = rt_load_u64(rt_tls_addr<RtTls>(), TLS_VT_CUR);
-    if rec == 0u64 { return false }
-    vt_park_on(rec, addr, expected, timeout_ns)
+    if task_tls_read(TLS_VT_CUR) == 0u64 { return false }
+    vt_call(VT_REQ_PARK, addr, expected.to_u64(), timeout_ns)
 }
 
 /// [[vt_park]] for vthread `rec`. Pinned, so `false`, while it sits in an `@export` frame it
@@ -535,21 +579,23 @@ priv fn vt_park_on(rec: u64, addr: u64, expected: u32, timeout_ns: u64) -> bool 
 
 /// The vthread side of `std.rt.wake_one_u32` and `std.rt.wake_all_u32`: makes one (`all`: every)
 /// vthread parked on `addr` runnable; whether it woke any. One load when no vthread ever ran.
+/// Otherwise a `SeqCst` fence, then the waiter count, before any lock (the other half of
+/// [[vt_park_on]]'s order).
 @inline
 pub fn vt_wake(addr: u64, all: bool) -> bool {
     let g: u64 = vt_page_loaded();
     if g == 0u64 { return false }
-    vt_wake_on(g, addr, all)
+    std.sync.fence(std.sync.Ordering.SeqCst);
+    if std.rt.atomic_load_at<u64>(g + VTG_WAITERS, std.sync.Ordering.SeqCst) == 0u64 { return false }
+    vt_call(VT_REQ_WAKE, addr, if all { 1u64 } else { 0u64 }, 0u64)
 }
 
-/// [[vt_wake]] on a started runtime: a `SeqCst` fence, then the waiter count, before any lock
-/// (the other half of [[vt_park_on]]'s order). A waiter is claimed by CAS out of [[VT_PARKED]];
-/// one a timer or its own re-read claimed first is skipped.
+/// [[vt_wake]] once waiters exist. A waiter is claimed by CAS out of [[VT_PARKED]]; one a timer
+/// or its own re-read claimed first is skipped.
 @cold
 @overflow(wrap)
 priv fn vt_wake_on(g: u64, addr: u64, all: bool) -> bool {
-    std.sync.fence(std.sync.Ordering.SeqCst);
-    if std.rt.atomic_load_at<u64>(g + VTG_WAITERS, std.sync.Ordering.SeqCst) == 0u64 { return false }
+    if g == 0u64 { return false }
     let b: u64 = vt_bucket(g, addr);
     let chain: u64 = 0u64;
     pool_lock_no_hint(b + B_LOCK, b + B_OWNER);
@@ -578,10 +624,14 @@ priv fn vt_wake_on(g: u64, addr: u64, all: bool) -> bool {
 
 /// `std.sys.Clock.sleep` on a vthread: a timed park on a word nobody wakes, so the carrier runs
 /// others meanwhile. `false` when the caller must sleep the OS thread ([[vt_park]]).
-@overflow(wrap)
+@inline
 pub fn vt_sleep(ns: u64) -> bool {
-    let rec: u64 = vt_current();
-    if rec == 0u64 { return false }
+    if task_tls_read(TLS_VT_CUR) == 0u64 { return false }
+    vt_call(VT_REQ_SLEEP, ns, 0u64, 0u64)
+}
+
+@overflow(wrap)
+priv fn vt_sleep_on(rec: u64, ns: u64) -> bool {
     let deadline: u64 = add_sat_u64(std.rt.monotonic_ns(), ns);
     loop {
         let now: u64 = std.rt.monotonic_ns();

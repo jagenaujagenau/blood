@@ -10168,6 +10168,12 @@ priv fn block_token_out_addr(o: BlockTokenOut) -> u64 = @intrinsic("atomic_addr"
 /// callers skip it.
 @overflow(trap)
 pub fn enter_blocking(kind: BlockKind) -> BlockToken {
+    // shortcut: vthread requests ride this call because the pinned compiler names it a runtime
+    // boundary, give them their own `RT_PROCESS_BOUNDARIES` entry once a release carries one.
+    if task_tls_read(TLS_VT_REQ) != 0u64 {
+        vt_hook_dispatch()
+        return block_token_none()
+    }
     if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return block_token_none() }
     let out = BlockTokenOut {}
     let out_a = block_token_out_addr(out)
@@ -10541,6 +10547,20 @@ pub fn pool_block_hint() {
     let _ = provide { PoolHookCall } {
         PoolHookCall.call(fp, POOL_HOOK_BLOCK_HINT, page, 0u64, 0u64, 0u64)
     };
+}
+
+/// Runs a pending vthread request ([[vt_call]]) through the hook on [[ROOT_VT_PAGE]]. The hook is
+/// a closure run by `JobSys.run`, so this file holds no call into `std/rt/vthread.blood`. With no
+/// page there is no vthread runtime, and the request is answered "not handled".
+@overflow(wrap)
+priv fn vt_hook_dispatch() {
+    let g: u64 = if std.os.target() is .Windows | .Wasm { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_VT_PAGE), .Acquire) };
+    if g == 0u64 {
+        task_tls_write(TLS_VT_REQ, 0u64);
+        task_tls_write(TLS_VT_ARG0, 0u64);
+        return ()
+    }
+    provide { JobSys } { JobSys.run(rt_load_u64(g, VTG_HOOK), 0u64) }
 }
 
 /// [[pool_block_hint]]'s in-pool handoff body on `page`, reached via `POOL_HOOK_BLOCK_HINT`.
