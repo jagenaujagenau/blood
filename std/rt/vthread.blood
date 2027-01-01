@@ -375,6 +375,7 @@ priv fn vt_handoff_pick(c: u64) -> u64 {
 /// pass through the carrier. `next` returns to the carrier registers `rec` would have (`VT_CJB`),
 /// and the carrier's run goes on ([[vt_run]]). A waker may have queued `rec` itself meanwhile:
 /// then it just runs on. Returns when `rec` is resumed.
+@inline(never)
 @overflow(wrap)
 priv fn vt_switch_to(rec: u64, next: u64) {
     std.rt.atomic_store_at<u64>(next + VT_STATE, VT_RUNNING, std.sync.Ordering.SeqCst);
@@ -388,7 +389,8 @@ priv fn vt_switch_to(rec: u64, next: u64) {
     // where `next` called `_setjmp`, and from this one site that is the return address the CPU
     // predicts (7 ns a round trip on `w4` pingpong). The functions come from a table in the
     // record and the index counts up, or LLVM splits the call in two. Nothing set between the
-    // two calls is read after the loop: `_longjmp` restores the registers of the first.
+    // two calls is read after the loop: `_longjmp` restores the registers of the first. Never
+    // inlined, so that holds whatever the caller does next.
     // shortcut: leans on the loop keeping one call site, drop it with the switch intrinsic.
     let i: u64 = 0u64;
     loop {
