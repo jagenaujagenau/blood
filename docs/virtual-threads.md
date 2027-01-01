@@ -73,7 +73,7 @@ A record is one mapping, so a new one costs one `mmap` and one `mprotect`:
 ```
 0          job words: code, env, live, state, home carrier
            queue link, wait links, wait address, timer deadline and links, pin baselines
-           saved task TLS words (the list below)
+           task TLS words: its own, and its carrier's
 1024       carrier jmp_buf, vthread jmp_buf (512 bytes each)
 7168       start ucontext_t     (6 KiB: Linux arm64's is 4,560 bytes)
 16384      guard page (16 KiB, PROT_NONE)
@@ -108,7 +108,7 @@ one naps, and at most half as many carriers look for jobs as are awake.
    That thread is busy with the parking vthread until the switch completes, so a
    wake that races the switch cannot run the vthread on two stacks. A park switches straight to
    the next runnable sibling when the carrier would pick it anyway (no job, queued wake or timer
-   waits there): 203 to 130 ns a `w4` pingpong round trip.
+   waits there).
 3. **A switch saves the task's TLS words and restores the carrier's.** The list (`vt_tls_switch`) is
    what the blocking worker sets around `JobSys.run` (`std/rt/blocking.blood`), plus
    `STATE_ACTIVE_SCOPE`, and `TLS_STACK_LO`/`TLS_STACK_HI` preset to the vthread's own stack so
@@ -146,7 +146,7 @@ one naps, and at most half as many carriers look for jobs as are awake.
 through `blocking_wait`, and a finished vthread reports through `blocking_done` or
 `blocking_done_trap`. `blocking_wait` parks with `park_point`, which reaches the hooked
 `park_u32`. A joiner on a vthread parks its vthread, and a joiner on the main thread parks the OS
-thread. Nothing in the scope, box or cancel code changes.
+thread. A park a cancel may end waits in one of two lock-free slots on its scope's hub.
 
 ### Limits and fallbacks
 
