@@ -103,6 +103,10 @@ priv shareable extern service PoolHookSys { @c_symbol("blood_rt_pool_hook") fn h
 @target(os = "linux", os = "macos", os = "windows")
 priv shareable extern service PoolHookCall { @indirect fn call(fp: u64, op: u64, page: u64, a: u64, b: u64, c: u64) -> u64; }
 
+/// Calls the vthread hook ([[vt_hook_dispatch]]): job code over its env, as `JobSys.run` calls it.
+@target(os = "linux", os = "macos")
+priv shareable extern service VtHookCall { @indirect fn call(code: u64, env: u64) -> u64; }
+
 priv const POOL_HOOK_ENTER: u64 = 1u64;
 priv const POOL_HOOK_EXIT: u64 = 2u64;
 priv const POOL_HOOK_THREAD_EXIT: u64 = 3u64;
@@ -10558,7 +10562,9 @@ pub fn pool_block_hint() {
 }
 
 /// Runs a pending vthread request ([[vt_call]]) through the hook on [[ROOT_VT_PAGE]]. With no
-/// page there is no vthread runtime, and the request is answered "not handled".
+/// page there is no vthread runtime, and the request is answered "not handled". The hook is
+/// called directly, not through `JobSys.run`: it takes no arena memory, so there is no mark to
+/// restore, and a park or wake saves two thread-local reads.
 @overflow(wrap)
 priv fn vt_hook_dispatch() {
     let g: u64 = if std.os.target() is .Windows | .Wasm { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_VT_PAGE), .Acquire) };
@@ -10567,7 +10573,7 @@ priv fn vt_hook_dispatch() {
         task_tls_write(TLS_VT_ARG0, 0u64);
         return ()
     }
-    provide { JobSys } { JobSys.run(rt_load_u64(g, VTG_HOOK), 0u64) }
+    let _ = provide { VtHookCall } { VtHookCall.call(rt_load_u64(g, VTG_HOOK), 0u64) };
 }
 
 /// [[pool_block_hint]]'s in-pool handoff body on `page`, reached via `POOL_HOOK_BLOCK_HINT`.
