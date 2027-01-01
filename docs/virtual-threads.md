@@ -11,14 +11,12 @@ in the same way at every call site, and a helper that waits needs `std.sys.Clock
 argues that this is the property worth keeping, and that Go keeps it by making a blocked call cheap
 instead of making it `async`.
 
-Blood keeps the property, but under `PoolTasks` a blocked task still costs an OS thread. The pool
-hands the blocked thread's runnable token to another carrier, which means another 8 MiB-reserved
-OS thread, up to `Tasks.carrier_limit()` (about 254 on a laptop). `bench/scheduler-eval` shows the
-cost: `w3` needs a thread per sleeping task, and `w5` times out because blocked shards hold every
-slot.
+Blood keeps the property, but under `PoolTasks` a blocked task still costs an OS thread: the pool
+hands its runnable token to another 8 MiB-reserved OS thread, up to `Tasks.carrier_limit()`.
+`bench/scheduler-eval` shows the cost: `w3` needs a thread per sleeping task, and `w5` times out:
+blocked shards hold every slot.
 
-Virtual threads fix the cost and leave the language alone. This is what Java 21 did with Loom:
-the same `Thread` API, a different runtime under it.
+Virtual threads fix the cost and leave the language alone, as Java 21 did with Loom.
 
 ## Usage
 
@@ -54,14 +52,13 @@ fn serve_one(i: u64) needs { std.sys.Clock } {
 | Sleep hook | `std.sys.Clock.sleep` | On a vthread, a timed park |
 | Layer | `std.tasks.VirtualTasks` in `std/tasks.blood` | `OffPoolTasks`' scope, box, join and cancel machinery, with `std.rt.vt_fork` in place of `std.rt.blocking_fork` |
 
-The park and wake wrappers already exist for this purpose. `std/sync/atomic.blood` keeps
-`park_u32_raw`, `wake_one_u32_raw` and `wake_all_u32_raw` as "unhooked futex primitives", and every
-`std.sync` type, `park_point`, `blocking_wait` and the channel waits go through the hookable
-`park_u32` / `wake_*_u32` wrappers.
+`std/sync/atomic.blood` keeps `park_u32_raw`, `wake_one_u32_raw` and `wake_all_u32_raw` as the
+unhooked futex primitives. Every `std.sync` type, `park_point`, `blocking_wait` and the channel
+waits go through the hookable `park_u32` / `wake_*_u32` wrappers.
 
-The hooks do not call the vthread runtime directly. They leave a request in four `RtTls` words and
-call `std.rt.enter_blocking`, which runs the hook stored on the `ROOT_VT_PAGE` page. The compiler
-already treats `enter_blocking` as a runtime boundary, so a package with `caps: []` can still lock
+The hooks do not call the vthread runtime directly. They leave a request in `RtTls` words and
+call `std.rt.enter_blocking`, which calls the hook stored on the `ROOT_VT_PAGE` page. The compiler
+treats `enter_blocking` as a runtime boundary, so a package with `caps: []` can still lock
 a `Mutex` or provide `Tasks.Deterministic`, pure tests stay on VM fibers, and a binary that never
 forks a vthread does not link the runtime. A direct call failed all three (measured:
 `std/tasks_tests.blood` refused `Tasks.Deterministic` for lack of `.Scheduler`).
@@ -88,16 +85,16 @@ One state word per record, moved only by CAS, says who owns the vthread: `New`, 
 `Running`, `Parked`, `Done`. A waker, a timer and the parker's own re-read all race for a parked
 vthread with a CAS out of `Parked`, so it is queued once.
 
-A carrier keeps up to 64 finished records. A job it starts reuses one, with no system call and
-warm pages. Past 64, a finished record is unmapped.
+A carrier keeps up to 64 finished records for the jobs it starts next (no system call, warm
+pages) and unmaps the rest.
 
 ### Placement
 
 `vt_fork` queues a job, unstarted, on the forker's carrier (the first one for a thread that is
 not a vthread). The carrier that starts it gives it a record and keeps it (rule 1). An idle
 carrier takes unstarted jobs only: half of those behind a running vthread, or a lone one after
-that run has lasted 100 us, so a pair that talks over a channel shares a carrier (`w4` pingpong
-p50 0.25 us, 0.33 us apart). A carrier that hosts a vthread offers a burst (three forked jobs
+that run has lasted 100 us, so a pair that talks over a channel shares a carrier and trades the
+thread by handoff (rule 2). A carrier that hosts a vthread offers a burst (three forked jobs
 or more) to empty carriers for 100 us: two vthreads that both want to run would share it for
 good.
 
@@ -106,9 +103,12 @@ good.
 1. **A vthread never migrates.** It runs only on the carrier that started it. LLVM treats `llvm.threadlocal.address` as `readnone`, so a frame that read a TLS
    address before a park may reuse it after. On the home carrier that address is still right.
    `shortcut: no work stealing of started vthreads, revisit once the compiler reloads TLS after a suspend point (compiler/bir/suspends.blood already finds them).`
-2. **Only the home carrier resumes a vthread.** A waker marks the vthread runnable and pushes it to
-   the home queue. The home carrier is busy running the parking vthread until the switch
-   completes, so a wake that races the switch cannot run the vthread on two stacks.
+2. **Only the home carrier's thread resumes a vthread.** A waker marks the vthread runnable and
+   pushes it to the home queue (a sibling on that carrier: to a list only that thread touches).
+   That thread is busy with the parking vthread until the switch completes, so a
+   wake that races the switch cannot run the vthread on two stacks. A park switches straight to
+   the next runnable sibling when the carrier would pick it anyway (no job, queued wake or timer
+   waits there): 203 to 130 ns a `w4` pingpong round trip.
 3. **A switch saves the task's TLS words and restores the carrier's.** The list (`vt_tls_exchange`) is
    what the blocking worker sets around `JobSys.run` (`std/rt/blocking.blood`), plus
    `STATE_ACTIVE_SCOPE`, and `TLS_STACK_LO`/`TLS_STACK_HI` preset to the vthread's own stack so
