@@ -107,8 +107,8 @@ priv const VTG_SPIN: u64 = 160u64;
 priv const VTG_PARKED: u64 = 168u64;
 priv const VTG_UP: u64 = 176u64;
 priv const VTG_CARRIER0: u64 = 256u64;
-priv const VTG_BUCKET0: u64 = 16384u64;
-priv const VTG_OSW0: u64 = 49152u64;
+priv const VTG_BUCKET0: u64 = 16640u64;
+priv const VTG_OSW0: u64 = 49408u64;
 pub const VT_MAX_CARRIERS: u64 = 64u64;
 priv const VT_BUCKETS: u64 = 1024u64;
 
@@ -117,22 +117,23 @@ priv const VT_BUCKETS: u64 = 1024u64;
 /// way), its start latch (`0` none, `1` starting, `2` running), its timer list with the earliest
 /// deadline it may hold (`0` for none), and its stack of finished records with their count (its
 /// own thread only). Then the FIFO of unstarted job nodes with its count (queue lock; the count
-/// is also read without it), the number of the run it is in (`C_BUSY`: `0` between runs, set
+/// is also read without it, [[vt_waiting]]), the number of the run it is in (`C_BUSY`: `0` between runs, set
 /// under the queue lock from the `C_RUNS` counter), how many woken vthreads it picked in a row
 /// while an unstarted job waited (`C_TURN`), whether its unstarted jobs are a burst it leaves to
 /// empty carriers (`C_HOLD`: `0` no, `1` yes, else the monotonic time the offer ends; queue lock), how many vthreads
 /// it started that have not finished (`C_LIVE`, its own thread only), how many parks there
 /// switched straight to the next vthread (`C_HANDOFFS`, written on its own thread only), and the
 /// FIFO of vthreads that a vthread running on it made runnable (`C_LOCAL_HEAD`, `C_LOCAL_TAIL`:
-/// its own thread only, so no lock; [[vt_next]] moves them behind `C_HEAD`'s).
-priv const VT_CARRIER_BYTES: u64 = 192u64;
+/// its own thread only, so no lock; [[vt_next]] moves them behind `C_HEAD`'s). Last, on a line of their
+/// own that the carrier rarely writes, the words a forking thread uses: the inbox of jobs just
+/// forked (`C_INBOX`: the newest node, linked to older ones, with their count in the high 16
+/// bits; [[vt_push_new]], [[vt_inbox_take]]), `C_SLEEPING` and `C_STARTED`.
+priv const VT_CARRIER_BYTES: u64 = 256u64;
 priv const C_LOCK: u64 = 0u64;
 priv const C_IDLE: u64 = 4u64;
 priv const C_OWNER: u64 = 8u64;
 priv const C_HEAD: u64 = 16u64;
 priv const C_TAIL: u64 = 24u64;
-priv const C_SLEEPING: u64 = 32u64;
-priv const C_STARTED: u64 = 36u64;
 priv const C_TIMERS: u64 = 40u64;
 priv const C_TIMER_MIN: u64 = 48u64;
 priv const C_FREE: u64 = 56u64;
@@ -148,6 +149,12 @@ priv const C_LIVE: u64 = 128u64;
 priv const C_HANDOFFS: u64 = 136u64;
 priv const C_LOCAL_HEAD: u64 = 144u64;
 priv const C_LOCAL_TAIL: u64 = 152u64;
+priv const C_INBOX: u64 = 192u64;
+priv const C_SLEEPING: u64 = 200u64;
+priv const C_STARTED: u64 = 204u64;
+/// The node address in a `C_INBOX` word; the bits above count the nodes, up to [[VT_IN_MAX]].
+priv const VT_IN_PTR: u64 = 0x0000_FFFF_FFFF_FFFFu64;
+priv const VT_IN_MAX: u64 = 0xFFFFu64;
 /// How long one run must last before an idle carrier takes the only job waiting behind it
 /// ([[vt_idle]]): longer than a vthread's first run takes to reach its first park. Also how
 /// long a carrier leaves a burst of jobs to empty carriers ([[vt_next]]).
@@ -347,6 +354,7 @@ priv fn vt_handoff_pick(c: u64) -> u64 {
     if next == 0u64
         || std.rt.atomic_load_at<u64>(c + C_HEAD, std.sync.Ordering.Relaxed) != 0u64
         || std.rt.atomic_load_at<u64>(c + C_NEW_N, std.sync.Ordering.Relaxed) != 0u64
+        || std.rt.atomic_load_at<u64>(c + C_INBOX, std.sync.Ordering.Relaxed) != 0u64
         || rt_load_u64(c, C_TIMER_MIN) != 0u64
     {
         return 0u64
@@ -398,7 +406,7 @@ pub fn vt_carrier_has_work() -> bool {
     if cur == 0u64 { return false }
     let c: u64 = rt_load_u64(cur, VT_HOME);
     c != 0u64 && (rt_load_u64(c, C_LOCAL_HEAD) != 0u64 || std.rt.atomic_load_at<u64>(c + C_HEAD, std.sync.Ordering.Relaxed) != 0u64
-        || std.rt.atomic_load_at<u64>(c + C_NEW_N, std.sync.Ordering.Relaxed) != 0u64)
+        || vt_waiting(c) != 0u64)
 }
 
 /// Unmaps a finished vthread's record and stack.
@@ -634,22 +642,66 @@ priv fn vt_ready(rec: u64) {
     vt_notify(c)
 }
 
-/// Queues unstarted job `node` on carrier `c`, and calls a thief when `c` cannot start it at
-/// once: it is running a vthread, or another job already waits. Three waiting jobs make a
-/// burst (`C_HOLD`, [[vt_next]]): two may be a pair that talks.
+/// Queues unstarted job `node` on carrier `c` from any thread, with no lock: one CAS links it
+/// at the head of `c`'s inbox and counts it in the word's high bits. The inbox word sits on a
+/// line `c` writes only when it takes the inbox or goes to sleep, so a thread that forks a
+/// flood keeps the line. Wakes `c` if it sleeps (`c` marks `C_SLEEPING` before its last look at
+/// the inbox, so one of the two sees the other), and calls a thief when `c` cannot start the
+/// job at once: it is running a vthread, or another job already waits.
 @overflow(wrap)
 priv fn vt_push_new(g: u64, c: u64, node: u64) {
-    pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
+    let old: u64 = std.rt.atomic_load_at<u64>(c + C_INBOX, std.sync.Ordering.Relaxed);
+    let n: u64 = loop {
+        let n: u64 = min_u64((old >> 48u64) + 1u64, VT_IN_MAX);
+        rt_store_u64(node, BLK_NODE_NEXT, old & VT_IN_PTR);
+        let (seen, won): (u64, bool) = std.rt.atomic_cas_at<u64>(c + C_INBOX, old, node | (n << 48u64), std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if won { break n }
+        old = seen
+    };
+    if std.rt.atomic_load_at<u32>(c + C_SLEEPING, std.sync.Ordering.SeqCst) != 0u32 {
+        let _ = std.rt.atomic_fetch_add_at<u32>(c + C_IDLE, 1u32, std.sync.Ordering.SeqCst);
+        std.rt.wake_one_u32_raw(c + C_IDLE)
+    }
+    if std.rt.atomic_load_at<u64>(g + VTG_SPIN, std.sync.Ordering.SeqCst) == 0u64
+        && (n >= 2u64 || std.rt.atomic_load_at<u64>(c + C_NEW_N, std.sync.Ordering.SeqCst) != 0u64
+            || std.rt.atomic_load_at<u64>(c + C_BUSY, std.sync.Ordering.SeqCst) != 0u64)
+    {
+        vt_wake_thief(g, 1u64, false)
+    }
+}
+
+/// Moves carrier `c`'s inbox to the tail of its FIFO of unstarted jobs, oldest first (queue
+/// lock held, by `c` or by a thief). Three waiting jobs make a burst (`C_HOLD`, [[vt_next]]):
+/// two may be a pair that talks. A taken node belongs to the taker alone: a pusher reads only
+/// the inbox word.
+@overflow(wrap)
+priv fn vt_inbox_take(c: u64) {
+    if std.rt.atomic_load_at<u64>(c + C_INBOX, std.sync.Ordering.SeqCst) == 0u64 { return }
+    let newest: u64 = std.rt.atomic_swap_at<u64>(c + C_INBOX, 0u64, std.sync.Ordering.SeqCst) & VT_IN_PTR;
+    let cur: u64 = newest;
+    let oldest: u64 = 0u64;
+    let n: u64 = 0u64;
+    while cur != 0u64 {
+        let next: u64 = rt_load_u64(cur, BLK_NODE_NEXT);
+        rt_store_u64(cur, BLK_NODE_NEXT, oldest);
+        oldest = cur;
+        cur = next;
+        n = n + 1u64
+    }
     let tail: u64 = rt_load_u64(c, C_NEW_TAIL);
-    if tail == 0u64 { rt_store_u64(c, C_NEW_HEAD, node) } else { rt_store_u64(tail, BLK_NODE_NEXT, node) }
-    rt_store_u64(c, C_NEW_TAIL, node);
-    let n: u64 = rt_load_u64(c, C_NEW_N) + 1u64;
-    std.rt.atomic_store_at<u64>(c + C_NEW_N, n, std.sync.Ordering.SeqCst);
-    if n >= 3u64 && rt_load_u64(c, C_HOLD) == 0u64 { std.rt.atomic_store_at<u64>(c + C_HOLD, 1u64, std.sync.Ordering.SeqCst) }
-    let crowded: bool = n >= 2u64 || std.rt.atomic_load_at<u64>(c + C_BUSY, std.sync.Ordering.SeqCst) != 0u64;
-    std.rt.mutex_unlock_at(c + C_LOCK, c + C_OWNER);
-    vt_notify(c);
-    if crowded { vt_wake_thief(g, 1u64, false) }
+    if tail == 0u64 { rt_store_u64(c, C_NEW_HEAD, oldest) } else { rt_store_u64(tail, BLK_NODE_NEXT, oldest) }
+    rt_store_u64(c, C_NEW_TAIL, newest);
+    let have: u64 = rt_load_u64(c, C_NEW_N) + n;
+    std.rt.atomic_store_at<u64>(c + C_NEW_N, have, std.sync.Ordering.SeqCst);
+    if have >= 3u64 && rt_load_u64(c, C_HOLD) == 0u64 { std.rt.atomic_store_at<u64>(c + C_HOLD, 1u64, std.sync.Ordering.SeqCst) }
+}
+
+/// How many unstarted jobs wait on carrier `c`, in its FIFO and its inbox (a hint: read without
+/// the queue lock, and low for a moment while [[vt_inbox_take]] moves them).
+@inline
+@overflow(wrap)
+priv fn vt_waiting(c: u64) -> u64 {
+    std.rt.atomic_load_at<u64>(c + C_NEW_N, std.sync.Ordering.SeqCst) + (std.rt.atomic_load_at<u64>(c + C_INBOX, std.sync.Ordering.SeqCst) >> 48u64)
 }
 
 /// Gets one more carrier looking for unstarted jobs, unless one already looks: wakes a sleeping
@@ -705,6 +757,7 @@ priv fn vt_wake_thief(g: u64, want: u64, offer: bool) {
 priv fn vt_next(g: u64, c: u64) -> u64 {
     loop {
         pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
+        vt_inbox_take(c);
         let local: u64 = rt_load_u64(c, C_LOCAL_HEAD);
         if local != 0u64 {
             let tail: u64 = rt_load_u64(c, C_TAIL);
@@ -784,8 +837,9 @@ priv fn vt_steal(g: u64, c: u64, lone: u64, lone_run: u64) -> bool {
         let offered: bool = std.rt.atomic_load_at<u64>(v + C_HOLD, std.sync.Ordering.SeqCst) != 0u64
             && std.rt.atomic_load_at<u64>(v + C_LIVE, std.sync.Ordering.Relaxed) != 0u64 && rt_load_u64(c, C_LIVE) == 0u64;
         let min: u64 = if (v == lone && run == lone_run) || offered { 1u64 } else { 2u64 };
-        if (run == 0u64 && !offered) || std.rt.atomic_load_at<u64>(v + C_NEW_N, std.sync.Ordering.SeqCst) < min { continue }
+        if (run == 0u64 && !offered) || vt_waiting(v) < min { continue }
         pool_lock_no_hint(v + C_LOCK, v + C_OWNER);
+        vt_inbox_take(v);
         let have: u64 = rt_load_u64(v, C_NEW_N);
         let head: u64 = rt_load_u64(v, C_NEW_HEAD);
         let tail: u64 = head;
@@ -831,7 +885,7 @@ priv fn vt_has_empty(g: u64, c: u64) -> bool {
 priv fn vt_jobs_wait(g: u64, c: u64, busy: bool) -> u64 {
     for i: u64 in 0u64..rt_load_u64(g, VTG_CARRIERS) {
         let v: u64 = g + VTG_CARRIER0 + i * VT_CARRIER_BYTES;
-        if v != c && std.rt.atomic_load_at<u64>(v + C_NEW_N, std.sync.Ordering.SeqCst) != 0u64
+        if v != c && vt_waiting(v) != 0u64
             && (!busy || std.rt.atomic_load_at<u64>(v + C_BUSY, std.sync.Ordering.SeqCst) != 0u64)
         {
             return v
@@ -910,7 +964,9 @@ priv fn vt_idle(g: u64, c: u64, wait_ns: u64) {
     let found: bool = false;
     if pool_ld(rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64) + POOL_SPIN_SUPPRESS_OFF) == 0u64 {
         for spins: u64 in 0u64..SPIN_SCANS {
-            if std.rt.atomic_load_at<u32>(c + C_IDLE, std.sync.Ordering.SeqCst) != seq || vt_steal(g, c, 0u64, 0u64) {
+            if std.rt.atomic_load_at<u32>(c + C_IDLE, std.sync.Ordering.SeqCst) != seq
+                || std.rt.atomic_load_at<u64>(c + C_INBOX, std.sync.Ordering.SeqCst) != 0u64 || vt_steal(g, c, 0u64, 0u64)
+            {
                 found = true;
                 break
             }
@@ -925,6 +981,7 @@ priv fn vt_idle(g: u64, c: u64, wait_ns: u64) {
     std.rt.atomic_store_at<u32>(c + C_SLEEPING, 1u32, std.sync.Ordering.SeqCst);
     let _ = std.rt.atomic_fetch_add_at<u64>(g + VTG_PARKED, 1u64, std.sync.Ordering.SeqCst);
     pool_lock_no_hint(c + C_LOCK, c + C_OWNER);
+    vt_inbox_take(c);
     let hold: u64 = if rt_load_u64(c, C_NEW_HEAD) == 0u64 { 0u64 } else { rt_load_u64(c, C_HOLD) };
     let now: u64 = if hold == 0u64 { 0u64 } else { std.rt.monotonic_ns() };
     let offer_ns: u64 = if hold > now { hold - now } else { 0u64 };
@@ -1001,8 +1058,8 @@ priv fn vt_carrier_up(c: u64) -> bool {
 }
 
 /// Queues `code` over a copy of the `pay`-byte packet at `env` as a vthread counted on `live`
-/// (the caller counted it already). The job waits on the forking vthread's carrier, or on the
-/// first carrier when the forker is not a vthread, until that carrier or an idle one starts it
+/// (the caller counted it already). The job waits in the inbox of the forking vthread's carrier,
+/// or of the first carrier when the forker is not a vthread, until that carrier or an idle one starts it
 /// ([[vt_next]], [[vt_steal]]); it stays where it starts. `false`, with nothing queued and
 /// `live` untouched, when vthreads cannot run here (Windows, Wasm), the job copy cannot be
 /// allocated, or no carrier thread can start.

@@ -408,3 +408,34 @@ test "VirtualTasks: a vthread woken from another thread runs while a pair on its
     }
     assert tried != 0u64
 }
+
+/// Forks `n` jobs from the calling thread; job `i` adds `i + 1` to `sum` and counts itself in `ran`.
+priv fn vt_flood(n: u64, sum: std.sync.Atomic<u64>, ran: std.sync.Atomic<u64>) {
+    provide { Tasks = std.tasks.VirtualTasks } {
+        scope {
+            for i in 0..n {
+                task_forget(fork {
+                    let _ = sum.fetch_add(i + 1u64, std.sync.Ordering.Relaxed)
+                    let _ = ran.fetch_add(vt_on_vthread(), std.sync.Ordering.Relaxed)
+                })
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "VirtualTasks: jobs that four OS threads fork at once each run exactly once" {
+    if vt_unsupported() { return }
+    let n: u64 = 20000u64
+    let sum = std.sync.Atomic.new<u64>(0u64)
+    let ran = std.sync.Atomic.new<u64>(0u64)
+    // Four threads that are not vthreads push to the first carrier's inbox together, while that
+    // carrier and the idle ones take from it.
+    provide { Tasks = std.rt.OffPoolTasks } {
+        scope {
+            for _ in 0..4u64 { task_forget(fork { vt_flood(n, sum, ran) }) }
+        }
+    }
+    assert ran.load(std.sync.Ordering.Relaxed) == 4u64 * n
+    assert sum.load(std.sync.Ordering.Relaxed) == 4u64 * (n * (n + 1u64) / 2u64)
+}
